@@ -190,6 +190,13 @@ describe('server-owned learning archives', () => {
     const id = created.body.draft.id;
     expect((await request(app).get('/api/generation-drafts').set('x-test-user', other)).body.drafts).toHaveLength(0);
     await request(app).get('/api/generation-drafts').set('x-test-user', owner).expect(200).then(res => expect(res.body.drafts[0].id).toBe(id));
+    await request(app).get('/api/generation-drafts').set('x-test-user', owner).set('x-expected-user-id', other)
+      .expect(409).then(res => expect(res.body.code).toBe('ACCOUNT_CHANGED'));
+    await request(app).patch('/api/generation-drafts/' + id).set('x-test-user', owner)
+      .send({ revision: 1, status: 'failed', expectedUserId: other }).expect(409)
+      .then(res => expect(res.body.code).toBe('ACCOUNT_CHANGED'));
+    await request(app).get('/api/generation-drafts').set('x-test-user', owner).set('x-expected-user-id', owner)
+      .expect(200).then(res => expect(res.body.drafts[0].revision).toBe(1));
     await request(app).patch(`/api/generation-drafts/${id}`).set('x-test-user', other).send({ revision: 1, status: 'failed' }).expect(404);
     await request(app).patch(`/api/generation-drafts/${id}`).set('x-test-user', owner).send({ status: 'generating' }).expect(400).then(res => expect(res.body.code).toBe('DRAFT_REVISION_REQUIRED'));
     await request(app).patch(`/api/generation-drafts/${id}`).set('x-test-user', owner).send({ revision: '1', status: 'generating' }).expect(400).then(res => expect(res.body.code).toBe('DRAFT_REVISION_REQUIRED'));

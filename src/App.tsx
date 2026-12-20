@@ -13,6 +13,9 @@ import { formatHafverCoins } from '../shared/economy';
 import { campaignSchema, learningStateSchema } from '../shared/schema';
 import { completeTask, buildDailySchedule, orderedReviews, createProgressForCampaign, getStats, getTaskReward, isTaskUnlocked, markSelfChecked, rateReview, setEvaluation, setEvidence, setSupplementalEvidence, switchCampaign, updateObjective, cacheLesson, recordAttempt, recordGridOutcome, activateTask } from './lib/engine';
 import { loadStateSafely, saveStateSafely, exportState, importState } from './lib/storage';
+import { GenerationDraftPicker } from './components/GenerationDraftPicker';
+import { draftList, generationInput, matchingDraft, restoreGenerationDraft, sameGenerationInput,
+  type GenerationDraft, type SavedGenerationDraft } from './lib/generationDraft';
 import { MainNavigation, type Tab } from './components/MainNavigation';
 import { LessonWorkspace } from './components/LessonWorkspace';
 import { TodaySchedule } from './components/TodaySchedule';
@@ -49,33 +52,13 @@ function assertServerSeason(season: ServerSeason, expectedId: string, minimumRev
 const pathTab = (path: string): Tab | undefined => ({ '/inventory':'inventory','/shop':'shop','/challenges':'challenges','/profile':'profile' } as Record<string,Tab>)[path];
 type Notification = { title: string; body?: string; tone?: 'success' | 'warning' } | null;
 type Connection = { configured: boolean; model: string; accounts?: boolean };
-type GenerationDraft = { id?: string; revision?: number; status?: string; finalCampaign?: Campaign; input: GoalInput; outline?: CurriculumOutline; stages: Record<string, Record<string, Campaign['stages'][number]['tasks']>> };
-type SavedGenerationDraft = { id: string; input: GoalInput; rulesVersion: number; outline?: CurriculumOutline; batches: Record<string, { stageId: string; chainId: string; batchKey: string; tasks: Campaign['stages'][number]['tasks'] }>; status: string; progress?: { completedTasks?: number; totalTasks?: number; stageTitle?: string; chainTitle?: string }; failure?: { code?: string; message?: string }; finalCampaign?: Campaign; revision: number };
-
 type BlueprintPreview = {
   campaign: Campaign;
   draft?: { id: string; revision: number };
 };
 
-function sameGenerationInput(a: GoalInput, b: GoalInput) {
-  return a.goal === b.goal && a.level === b.level && a.days === b.days && a.dailyMinutes === b.dailyMinutes
-    && a.ultimateReward === b.ultimateReward && a.desiredArtifact === b.desiredArtifact
-    && a.language === b.language && a.sourceMaterial === b.sourceMaterial;
-}
-
-function restoreGenerationDraft(saved: SavedGenerationDraft): GenerationDraft {
-  const stages: GenerationDraft['stages'] = {};
-  for (const batch of Object.values(saved.batches ?? {})) {
-    if (!Array.isArray(batch.tasks)) continue;
-    stages[batch.stageId] ??= {};
-    const existing = stages[batch.stageId][batch.chainId] ?? [];
-    const byId = new Map([...existing, ...batch.tasks].map(task => [task.id, task]));
-    stages[batch.stageId][batch.chainId] = [...byId.values()];
-  }
-  return { id: saved.id, revision: saved.revision, status: saved.status, input: saved.input, outline: saved.outline as CurriculumOutline | undefined, stages, finalCampaign: saved.finalCampaign };
-}
-
 const defaultGoal = NUMPY_DEMO_CAMPAIGN.goal;
+const defaultReward = '把第一个真正能用的小工具部署起来';
 
 function createSeasonState(campaign: Campaign): LearningState {
   const independentCampaign = { ...campaign, id: `${campaign.id.slice(0, 90)}-${createOperationId()}` };
@@ -125,7 +108,7 @@ function App() {
   const [level, setLevel] = useState('零基础');
   const [days, setDays] = useState(28);
   const [dailyMinutes, setDailyMinutes] = useState(45);
-  const [reward, setReward] = useState('把第一个真正能用的小工具部署起来');
+  const [reward, setReward] = useState(defaultReward);
   const [busy, setBusy] = useState<'generate' | 'evaluate' | 'lesson' | 'schedule' | 'settle' | null>(null);
   const [saveError, setSaveError] = useState(loaded.warning ?? '');
   const [syncStatus, setSyncStatus] = useState<'loading' | 'saving' | 'saved' | 'error' | 'conflict'>('loading');
@@ -409,6 +392,7 @@ function App() {
     assetSequence.current += 1;
     setAssetsPending(false);
     if (!accountUser) { archiveRequest.current?.abort(); serverArchive.current = null; serverHydrated.current = false; setSavedGenerationDrafts([]); setBlueprint(null); setGenerationDraft(null); setScopedUserId(undefined); setStorageScope(); return; }
+    setSavedGenerationDrafts([]); setGenerationDraft(null); setBlueprint(null);
     const controller = new AbortController(); archiveRequest.current?.abort(); archiveRequest.current = controller;
     seasonSwitchSequence.current += 1; seasonSelectionQueue.current = Promise.resolve(); seasonSelectionRevisionRef.current = 0; setSeasonSelectionRevision(0);
     serverHydrated.current = false; serverArchive.current = null; setScopedUserId(undefined);
@@ -444,10 +428,12 @@ function App() {
         setServerSeasons(payload.seasons?.length ? payload.seasons : [season]);
         setCurrentSeasonId(season.id); seasonSelectionRevisionRef.current=payload.selectionRevision??0; setSeasonSelectionRevision(seasonSelectionRevisionRef.current);
         try {
-          const draftResponse = await apiFetch('/api/generation-drafts', { signal: requestSignal(8000, controller.signal) });
+          const draftResponse = await apiFetch('/api/generation-drafts', {
+            signal: requestSignal(8000, controller.signal), cache: 'no-store', headers: { 'x-expected-user-id': accountUser.id },
+          });
           if (draftResponse.ok) {
             const draftPayload = await draftResponse.json() as { drafts: SavedGenerationDraft[] };
-            if (!controller.signal.aborted) setSavedGenerationDrafts(draftPayload.drafts.filter(draft => draft.status !== 'activated'));
+            if (!controller.signal.aborted) setSavedGenerationDrafts(draftList(draftPayload.drafts));
           } else if (!controller.signal.aborted) setGenerationMessage('服务器生成草稿暂不可读取；已登录状态和学习赛季已正常恢复。');
         } catch { if (!controller.signal.aborted) setGenerationMessage('服务器生成草稿暂不可读取；可稍后重试，学习赛季已正常恢复。'); }
         void refreshServerRewards(controller.signal);
@@ -766,16 +752,19 @@ function App() {
   };
 
   const restoreSavedGenerationDraft = (saved: SavedGenerationDraft) => {
+    if (!accountUser || busy || goalOpen || activationInFlight.current || archiveRequest.current?.signal.aborted ||
+        !savedGenerationDrafts.includes(saved)) return;
     const draft = restoreGenerationDraft(saved);
+    setExtractedPreferences({});
     setGenerationDraft(draft);
-    setGoal(saved.input.goal); setLevel(saved.input.level); setDays(saved.input.days); setDailyMinutes(saved.input.dailyMinutes); setReward(saved.input.ultimateReward); setSourceMaterial(saved.input.sourceMaterial ?? ''); setLanguagePreference(saved.input.language ?? 'mixed');
+    setGoal(saved.input.goal); setLevel(saved.input.level); setDays(saved.input.days); setDailyMinutes(saved.input.dailyMinutes); setReward(saved.input.desiredArtifact ?? saved.input.ultimateReward); setSourceMaterial(saved.input.sourceMaterial ?? ''); setLanguagePreference(saved.input.language ?? 'mixed');
     setBlueprint(saved.status === 'awaiting-confirmation' && saved.finalCampaign
       ? { campaign: saved.finalCampaign, draft: { id: saved.id, revision: saved.revision } } : null);
     setGenerationMessage(saved.status === 'awaiting-confirmation' ? '课程已完整生成并保存在服务器，等待你确认创建赛季。' : `服务器草稿已恢复 · ${saved.progress?.completedTasks ?? Object.values(draft.stages).flatMap(chains => Object.values(chains)).reduce((sum, tasks) => sum + tasks.length, 0)} 项任务已保存；继续时只会补缺失批次。`); setGoalOpen(true);
   };
 
   const activateBlueprint = async () => {
-    if (!blueprint || activationInFlight.current) return;
+    if (!blueprint || busy || activationInFlight.current) return;
     const { campaign: pendingCampaign, draft: target } = blueprint;
     if (accountUser) {
       const scope = archiveRequest.current;
@@ -901,24 +890,41 @@ function App() {
   };
 
   const runGeneration = async () => {
+    if (busy || activeRequest.current || activationInFlight.current) return;
     if (goal.trim().length < 12) { flash({ title: '行动目标还不够具体', body: '写明想达成什么，以及最终要交付什么。', tone: 'warning' }); return; }
     if (sourceMaterial.length > 20_000) { setGenerationMessage(`材料共 ${sourceMaterial.length} 字符，当前上限 20000。请手动选择并保留需要使用的页码或段落范围；系统不会静默截断。`); return; }
     const budget = planCurriculumBudget({ days, dailyMinutes });
     if (!budget.feasible) { setGenerationMessage(budget.suggestion ?? budget.rationale); return; }
     setBusy('generate'); setGenerationMessage('准备课程总纲…');
-    const timeout = window.setTimeout(() => activeRequest.current?.abort('generation-deadline'), 15 * 60 * 1000);
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    const scope = accountUser ? archiveRequest.current : null;
+    const currentAccount = () => !scope || (archiveRequest.current === scope && !scope.signal.aborted);
+    const abort = () => controller.abort();
+    scope?.signal.addEventListener('abort', abort, { once: true });
+    const ensureCurrent = () => {
+      if (!currentAccount() || activeRequest.current !== controller) throw new DOMException('请求已取消', 'AbortError');
+      checkActive(controller.signal);
+    };
+    const timeout = window.setTimeout(() => controller.abort(new DOMException('生成超时', 'TimeoutError')), 15 * 60 * 1000);
     let recoverableDraft: GenerationDraft | undefined;
     let revisionConflict = false;
     try {
-      const input: GoalInput = { goal: goal.trim(), level, days, dailyMinutes, ultimateReward: reward.trim() || '完成一项真实可用的成果', desiredArtifact: reward.trim() || undefined, language: languagePreference, sourceMaterial: sourceMaterial || undefined };
-      const controller = new AbortController(); activeRequest.current = controller;
+      ensureCurrent();
+      const input = generationInput({
+        goal: goal.trim(), level: level.trim(), days, dailyMinutes,
+        ultimateReward: reward.trim() || '完成一项真实可用的成果', desiredArtifact: reward.trim() || undefined,
+        language: languagePreference, sourceMaterial: sourceMaterial || undefined,
+      }, generationDraft?.input);
       const storageKey = `ninegrid.curriculum-draft.v4.${accountUser?.id ?? 'guest'}`;
       const sameInput = (candidate: GoalInput) => sameGenerationInput(candidate, input);
       let draft = generationDraft && sameInput(generationDraft.input) ? structuredClone(generationDraft) : null;
       if (accountUser) {
         const response = await apiFetch('/api/generation-drafts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ input, rulesVersion: 4, draftId: draft?.id, expectedUserId: accountUser.id }), signal: controller.signal });
-        const payload = await response.json(); if (!response.ok) throw new Error(payload.error ?? payload.code ?? '服务器生成草稿无法保存');
-        const saved = payload.draft as SavedGenerationDraft;
+        const payload = await response.json();
+        ensureCurrent();
+        if (!response.ok) throw new Error(payload.error ?? payload.code ?? '服务器生成草稿无法保存');
+        const saved = matchingDraft(payload.draft, input, draft?.id, draft?.revision);
         draft = restoreGenerationDraft(saved);
         setSavedGenerationDrafts(previous => [saved, ...previous.filter(item => item.id !== saved.id)]);
       } else if (!draft) {
@@ -930,16 +936,27 @@ function App() {
       const persistLocal = (next: GenerationDraft) => { draft = next; recoverableDraft = next; setGenerationDraft(next); if (!accountUser) try { localStorage.setItem(storageKey, JSON.stringify(next)); } catch { setGenerationMessage('本机草稿空间不足；本轮生成无法可靠续接。请释放浏览器存储空间后重试。'); throw new Error('本机生成草稿保存失败'); } };
       const persistServer = async (body: Record<string, unknown>) => {
         if (!accountUser || !draft?.id) return;
-        const response = await apiFetch(`/api/generation-drafts/${draft.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: draft.revision, ...body }) });
+        ensureCurrent();
+        const response = await apiFetch(`/api/generation-drafts/${draft.id}`, {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+          body: JSON.stringify({ ...body, revision: draft.revision, expectedUserId: accountUser.id }),
+        });
         const payload = await response.json();
+        ensureCurrent();
         if (!response.ok && response.status === 409 && payload.code === 'DRAFT_REVISION_CONFLICT') {
           revisionConflict = true;
-          const latestResponse = await apiFetch('/api/generation-drafts');
+          setGenerationMessage('草稿已在另一设备更新。请重新读取后继续。');
+          const latestResponse = await apiFetch('/api/generation-drafts', {
+            signal: controller.signal, cache: 'no-store', headers: { 'x-expected-user-id': accountUser.id },
+          });
           if (latestResponse.ok) {
             const latestPayload = await latestResponse.json() as { drafts: SavedGenerationDraft[] };
-            const latest = latestPayload.drafts.find(item => item.id === draft?.id);
-            setSavedGenerationDrafts(latestPayload.drafts.filter(item => item.status !== 'activated'));
+            ensureCurrent();
+            const items = draftList(latestPayload.drafts);
+            const latest = items.find(item => item.id === draft?.id);
+            setSavedGenerationDrafts(items);
             if (latest) {
+              matchingDraft(latest, input, draft.id, draft.revision);
               draft = restoreGenerationDraft(latest); recoverableDraft = draft; setGenerationDraft(draft);
               setBlueprint(latest.status === 'awaiting-confirmation' && latest.finalCampaign
                 ? { campaign: latest.finalCampaign, draft: { id: latest.id, revision: latest.revision } } : null);
@@ -949,7 +966,7 @@ function App() {
           throw new Error('草稿版本冲突：已重新读取服务器版本，本轮更新未覆盖另一设备的修改。');
         }
         if (!response.ok) throw new Error(payload.error ?? payload.code ?? '服务器生成草稿保存失败');
-        const saved = payload.draft as SavedGenerationDraft;
+        const saved = matchingDraft(payload.draft, input, draft.id, (draft.revision ?? 0) + 1);
         draft = restoreGenerationDraft(saved); recoverableDraft = draft; setGenerationDraft(draft); setSavedGenerationDrafts(previous => [saved, ...previous.filter(item => item.id !== saved.id)]);
       };
       if (draft) recoverableDraft = draft;
@@ -967,8 +984,10 @@ function App() {
           if (callsMade >= 40) throw new Error('已达到单轮最多 40 次模型调用上限；草稿可恢复，稍后继续未完成批次。');
           callsMade++;
           try {
+            ensureCurrent();
             const response = await apiFetch(path, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
             const payload = await response.json();
+            ensureCurrent();
             if (response.ok) return payload;
             const code = payload.code ?? 'PROVIDER_ERROR';
             const error = Object.assign(new Error(payload.error ?? code), { code, status: response.status });
@@ -1031,15 +1050,34 @@ function App() {
       flash({ title: '课程蓝图已生成，等待确认', body: `${newCampaign.stages.length} 个阶段，${newCampaign.stages.reduce((n, stage) => n + stage.tasks.length, 0)} 个课程任务。确认后才会替换当前行动线。`, tone: 'success' });
       setGenerationMessage(`${newCampaign.stages.length} 个阶段的主线与支线均通过 Schema、依赖及预算校验；完整蓝图已保存，等待确认创建赛季。`);
     } catch (error) {
-      const aborted = error instanceof DOMException && error.name === 'AbortError';
+      if (!currentAccount() || activeRequest.current !== controller) return;
+      const aborted = controller.signal.aborted
+        ? controller.signal.reason?.name !== 'TimeoutError'
+        : error instanceof DOMException && error.name === 'AbortError';
       const message = aborted ? '生成已取消' : error instanceof Error ? error.message : '连接 DeepSeek 时发生未知错误。';
       if (recoverableDraft?.id && accountUser && !revisionConflict) {
         const code = aborted ? 'CANCELLED' : (error as Error & { code?: string })?.code ?? 'GENERATION_FAILED';
-        void apiFetch(`/api/generation-drafts/${recoverableDraft.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: aborted ? 'cancelled' : 'failed', failure: { code, message }, revision: recoverableDraft.revision }) }).then(async response => { if (response.ok) { const payload = await response.json() as { draft: SavedGenerationDraft }; setSavedGenerationDrafts(previous => [payload.draft, ...previous.filter(item => item.id !== payload.draft.id)]); } }).catch(() => undefined);
+        const failed = recoverableDraft;
+        void apiFetch(`/api/generation-drafts/${failed.id}`, {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' }, signal: requestSignal(8000, scope?.signal),
+          body: JSON.stringify({ status: aborted ? 'cancelled' : 'failed', failure: { code, message },
+            revision: failed.revision, expectedUserId: accountUser.id }),
+        }).then(async response => {
+          if (!response.ok) return;
+          const payload = await response.json();
+          if (!currentAccount()) return;
+          const saved = matchingDraft(payload.draft, failed.input, failed.id, (failed.revision ?? 0) + 1);
+          setSavedGenerationDrafts(previous => previous.map(item =>
+            item.id === saved.id && item.revision < saved.revision ? saved : item));
+        }).catch(() => undefined);
       }
       if (!revisionConflict) setGenerationMessage(`生成中断：${message}。已完成阶段保留，点击“继续/重试”只补失败部分。`);
       flash({ title: message, body: '当前赛季和进度已保留；已通过校验的批次保留，可从失败位置继续。', tone: 'warning' });
-    } finally { window.clearTimeout(timeout); activeRequest.current = null; setBusy(null); }
+    } finally {
+      window.clearTimeout(timeout);
+      scope?.signal.removeEventListener('abort', abort);
+      if (activeRequest.current === controller) { activeRequest.current = null; setBusy(null); }
+    }
   };
 
   const openGoal = () => { setBlueprint(null); setGoalOpen(true); };
@@ -1375,6 +1413,8 @@ function App() {
       setState(loaded.isNew ? switchCampaign(loaded.state, NUMPY_DEMO_CAMPAIGN) : loaded.state);
       setServerSeasons([]); setServerWallet(0); setServerInventory([]); setServerLedger([]); setHintLevels({}); setDiagnosticMode(false); setAdaptation(null);
       setBlueprint(null); setGenerationDraft(null); setSavedGenerationDrafts([]); setGoalOpen(false);
+      setLevel('零基础'); setDays(28); setDailyMinutes(45); setReward(defaultReward);
+      setLanguagePreference('mixed'); setExtractedPreferences({});
       setGoal(defaultGoal); setSourceMaterial(''); setGenerationMessage(''); setApiKey('');
       setAccountUser(null); setAuthLoaded(true); setScopedUserId(undefined); setTab('missions');
     } catch (error) { flash({ title: '退出登录失败', body: error instanceof Error ? error.message : '请重试。', tone: 'warning' }); }
@@ -1490,7 +1530,8 @@ function App() {
           <button type="button" onClick={() => { setAllowOverwrite(true); setSaveError(''); }}>我已备份旧存档，允许使用新存档</button>
         </div> : null}
       </div>}
-      {accountUser && savedGenerationDrafts.find(draft => draft.status !== 'activated') && <div className="storage-warning" role="status"><span>服务器有可恢复的课程草稿：{savedGenerationDrafts.find(draft => draft.status !== 'activated')?.status === 'awaiting-confirmation' ? '完整课程待确认' : '已保存部分生成结果'}。</span><button onClick={() => restoreSavedGenerationDraft(savedGenerationDrafts.find(draft => draft.status !== 'activated')!)}>恢复生成草稿</button></div>}
+      {accountUser && <GenerationDraftPicker key={accountUser.id} drafts={savedGenerationDrafts}
+        disabled={!!busy || activating || goalOpen} onRestore={restoreSavedGenerationDraft} />}
 
       <div className="page-wrap">
         <section className="season-banner">
@@ -1635,15 +1676,15 @@ function GoalModal({ goal, level, days, minutes, reward, connection, model, busy
     <div className="modal-heading"><span className="modal-icon"><Target size={19}/></span><div><h2 id="goal-modal-title">{preview ? '课程蓝图 · 部署前预览' : '输入你想学习的内容。'}</h2><p>自然语言、教学大纲或考试范围均可；AI 会先给出课程蓝图，确认后才开始保存为新目标。</p></div></div>
     {!preview && <><label className="form-field goal-field"><span><b>01</b>你想学习什么？</span><textarea value={goal} onChange={event => onGoal(event.target.value)} minLength={12} maxLength={8000} placeholder="例如：我刚学 NumPy 的 ndarray、shape、dtype，希望四周后能独立完成基础数据处理，为机器学习做准备。每天一小时，英文为主、中文辅助。我看讲解能懂，但自己经常不会写代码。" /><small className="field-hint">系统会从描述中提取起点、预算、周期与偏好；生成后请核对蓝图再确认。</small>{(inferred.days||inferred.dailyMinutes||inferred.language)&&<small className="extracted-preferences">识别到：{inferred.days?`${inferred.days} 天`:'周期未提取'} · {inferred.dailyMinutes?`${inferred.dailyMinutes} 分钟/日`:'每日预算使用可编辑默认值'} · {inferred.language==='en'?'英文':inferred.language==='zh'?'中文':'英文为主、中文辅助'}；下方字段已更新，可直接修改。</small>}</label>
     <label className="form-field material-field"><span><b>02</b>课程大纲 / 知识点 / 考试范围 <small>可选，可粘贴或读取本地纯文本文件</small></span><textarea value={sourceMaterial} onChange={event=>onSourceMaterial(event.target.value)} placeholder="粘贴教材目录、课程大纲或你整理的知识点。链接请粘贴实际摘录；应用不会假装已读取网页。"/><input aria-label="读取本地文本材料" type="file" accept=".txt,.md,.csv,text/plain,text/markdown" onChange={onFile}/><small className={`field-hint ${sourceMaterial.length>20000?'field-error':''}`}>已读取 {sourceMaterial.length} / 20000 字符。超限时不会截断冒充完整阅读；请手动选择范围并保留页码或段落说明。只有所贴文本会被用于生成。</small></label>
-    <div className="form-columns"><label className="form-field"><span><b>02</b>当前基础</span><select value={level} onChange={event => onLevel(event.target.value)}><option>零基础</option><option>了解一些，需要补基础</option><option>已有基础，想进阶</option><option>有经验，冲刺专精</option></select></label><label className="form-field"><span><b>03</b>赛季长度 <small>天</small></span><input type="number" min={1} max={365} value={days} onChange={event => onDays(Math.max(1, Math.min(365, Number(event.target.value))))}/></label></div>
-    <div className="form-columns"><label className="form-field"><span><b>04</b>每天预算 <small>分钟</small></span><input type="number" min={1} max={1440} step={5} value={minutes} onChange={event => onMinutes(Math.max(1, Math.min(1440, Number(event.target.value))))}/></label><label className="form-field"><span><b>05</b>最终交付成果 <small>可修改</small></span><input value={reward} maxLength={2000} onChange={event => onReward(event.target.value)} placeholder="描述你想独立完成的成果"/></label></div>
-    <label className="form-field"><span><b>06</b>语言偏好</span><select value={language} onChange={event=>onLanguage(event.target.value as 'en'|'zh'|'mixed')}><option value="mixed">英文为主，中文辅助</option><option value="en">简单英文为主</option><option value="zh">中文为主</option></select></label></>}
-    {preview && <div className="blueprint-preview"><div className="blueprint-summary"><span className="micro-label">{preview.source==='deepseek'?'AI BLUEPRINT · REAL API RESPONSE':'LOCAL NUMPY WALKTHROUGH · NO AI CLAIM'}</span><h3>{preview.title}</h3><p>{preview.goal}</p><p><strong>起点：</strong>{preview.level}</p><p><strong>最终作品：</strong>{preview.desiredArtifact??preview.ultimateReward}</p><p><strong>前置知识：</strong>{preview.prerequisites?.join('；')??'将按已知起点逐步补足，不默认高级基础。'}</p></div>{preview.stages.map((stage,index)=><section className="blueprint-stage" key={stage.id}><header><span>阶段 {String(index+1).padStart(2,'0')}</span><strong>{stage.title}</strong><small>{stage.tasks.reduce((sum,item)=>sum+item.minutes,0)} 分钟 · 主线 {stage.mainlineTaskIds?.length??stage.tasks.filter(item=>(item.track??'main')==='main').length} 项</small></header><p>{stage.description}</p><div className="blueprint-chain-list">{stage.chains?.map(chain=><div key={chain.id}><b>{chain.track==='main'?'主线':'支线'} · {chain.title}</b><span>{chain.taskIds.map(id=>stage.tasks.find(task=>task.id===id)?.title??id).join(' → ')}</span></div>)??stage.tasks.map(task=><div key={task.id}><b>{task.track==='branch'?'支线':'主线'} · {task.title}</b><span>{task.acceptance}</span></div>)}</div></section>)}<div className="blueprint-controls"><label>目标周期（天）<input type="number" min={1} max={365} value={days} onChange={event=>onDays(Math.max(1,Math.min(365,Number(event.target.value))))}/></label><label>每日预算（分钟）<input type="number" min={1} max={1440} value={minutes} onChange={event=>onMinutes(Math.max(1,Math.min(1440,Number(event.target.value))))}/></label><label>难度 / 当前基础<input value={level} onChange={event=>onLevel(event.target.value)}/></label><button onClick={onGenerate} disabled={busy}>按调整后的预算重新生成</button></div><div className="blueprint-grid">{preview.nineGrid?.map(grid=><div key={grid.id}><strong>{grid.title}</strong><span>{grid.ability}</span><small>解锁：{grid.unlockTaskIds.map(id=>preview.stages.flatMap(stage=>stage.tasks).find(task=>task.id===id)?.title??id).join('、')}</small></div>)}</div><p className="source-provenance">生成状态：{preview.source==='deepseek'?'已收到并通过 Schema 校验的 AI 蓝图。':'离线预置 NumPy 示例，没有调用或模拟 DeepSeek。'}</p></div>}
+    <div className="form-columns"><label className="form-field"><span><b>03</b>当前基础</span><select value={level} onChange={event => onLevel(event.target.value)}><option>零基础</option><option>了解一些，需要补基础</option><option>已有基础，想进阶</option><option>有经验，冲刺专精</option></select></label><label className="form-field"><span><b>04</b>赛季长度 <small>天</small></span><input type="number" min={1} max={365} value={days} onChange={event => onDays(Math.max(1, Math.min(365, Number(event.target.value))))}/></label></div>
+    <div className="form-columns"><label className="form-field"><span><b>05</b>每天预算 <small>分钟</small></span><input type="number" min={1} max={1440} step={5} value={minutes} onChange={event => onMinutes(Math.max(1, Math.min(1440, Number(event.target.value))))}/></label><label className="form-field"><span><b>06</b>最终交付成果 <small>可修改</small></span><input value={reward} maxLength={2000} onChange={event => onReward(event.target.value)} placeholder="描述你想独立完成的成果"/></label></div>
+    <label className="form-field"><span><b>07</b>语言偏好</span><select value={language} onChange={event=>onLanguage(event.target.value as 'en'|'zh'|'mixed')}><option value="mixed">英文为主，中文辅助</option><option value="en">简单英文为主</option><option value="zh">中文为主</option></select></label></>}
+    {preview && <div className="blueprint-preview"><div className="blueprint-summary"><span className="micro-label">{preview.source==='deepseek'?'AI BLUEPRINT · REAL API RESPONSE':'LOCAL NUMPY WALKTHROUGH · NO AI CLAIM'}</span><h3>{preview.title}</h3><p>{preview.goal}</p><p><strong>起点：</strong>{preview.level}</p><p><strong>最终作品：</strong>{preview.desiredArtifact??preview.ultimateReward}</p><p><strong>前置知识：</strong>{preview.prerequisites?.join('；')??'将按已知起点逐步补足，不默认高级基础。'}</p></div>{preview.stages.map((stage,index)=><section className="blueprint-stage" key={stage.id}><header><span>阶段 {String(index+1).padStart(2,'0')}</span><strong>{stage.title}</strong><small>{stage.tasks.reduce((sum,item)=>sum+item.minutes,0)} 分钟 · 主线 {stage.mainlineTaskIds?.length??stage.tasks.filter(item=>(item.track??'main')==='main').length} 项</small></header><p>{stage.description}</p><div className="blueprint-chain-list">{stage.chains?.map(chain=><div key={chain.id}><b>{chain.track==='main'?'主线':'支线'} · {chain.title}</b><span>{chain.taskIds.map(id=>stage.tasks.find(task=>task.id===id)?.title??id).join(' → ')}</span></div>)??stage.tasks.map(task=><div key={task.id}><b>{task.track==='branch'?'支线':'主线'} · {task.title}</b><span>{task.acceptance}</span></div>)}</div></section>)}<div className="blueprint-controls"><label>目标周期（天）<input type="number" min={1} max={365} value={days} onChange={event=>onDays(Math.max(1,Math.min(365,Number(event.target.value))))}/></label><label>每日预算（分钟）<input type="number" min={1} max={1440} value={minutes} onChange={event=>onMinutes(Math.max(1,Math.min(1440,Number(event.target.value))))}/></label><label>难度 / 当前基础<input value={level} onChange={event=>onLevel(event.target.value)}/></label><button onClick={onGenerate} disabled={busy || activating}>按调整后的预算重新生成</button></div><div className="blueprint-grid">{preview.nineGrid?.map(grid=><div key={grid.id}><strong>{grid.title}</strong><span>{grid.ability}</span><small>解锁：{grid.unlockTaskIds.map(id=>preview.stages.flatMap(stage=>stage.tasks).find(task=>task.id===id)?.title??id).join('、')}</small></div>)}</div><p className="source-provenance">生成状态：{preview.source==='deepseek'?'已收到并通过 Schema 校验的 AI 蓝图。':'离线预置 NumPy 示例，没有调用或模拟 DeepSeek。'}</p></div>}
     <details className="model-connection"><summary><span><KeyRound size={14}/> DeepSeek 连接 <i>{connection.configured ? '· 本机服务已连接' : '· 也可在服务器 .env 配置'}</i></span><ChevronDown size={14}/></summary><div className="connection-fields"><label className="form-field"><span>模型</span><select value={model} onChange={event => onModel(event.target.value)}><option value="deepseek-flash">DeepSeek Flash · 高效部署</option><option value="deepseek-v4-flash">DeepSeek V4 Flash</option><option value="deepseek-v4-pro">DeepSeek V4 Pro</option></select></label><label className="form-field"><span>本次密钥 <small>离开页面即清除</small></span><input type="password" autoComplete="off" value={apiKey} onChange={event => onApiKey(event.target.value)} placeholder={connection.configured ? '已在本机 .env 配置，留空即可' : 'sk-… · 只发往官方 DeepSeek API'} /></label><p className="key-privacy"><ShieldCheck size={13}/> 密钥只在此页面内存中，并经本地服务端发送到 api.deepseek.com。不含在备份里。</p></div></details>
     <div className="method-callout"><Orbit size={16}/><span><strong>这条行动线会如何学习</strong><small>持续调查概念关系 → 关掉资料主动回忆 → 产出作品 → 按记忆情况安排复习。阶段梯度帮助开始和坚持，不以连续时长发奖。</small></span></div>
     {!preview && generationMessage && <p className="source-provenance" role="status" aria-live="polite">生成进度：{generationMessage}</p>}
     {preview?.seasonalCollectible&&<section className="season-collectible-preview"><span>本赛季限定红色收藏 · 预览</span><strong>{preview.seasonalCollectible.name}</strong><p>{preview.seasonalCollectible.story}</p><small>{preview.seasonalCollectible.appearance}</small><small>获得条件：完成“{preview.stages.at(-1)?.tasks.find(task=>task.id===preview.seasonalCollectible?.finalTaskId)?.title??preview.stages.at(-1)?.gateTaskIds?.[0]??'最终阶段验收'}”并通过 AI 核验；限定藏品每个学习目标仅领取一次，不可出售。</small></section>}
-    <div className="modal-actions"><span>旧赛季会保留；示例无需 API，生成真实蓝图需要 Key。</span>{activating ? <span role="status">正在核对课程…</span> : busy ? <button className="text-button" onClick={onCancelGeneration}>取消生成</button> : <><button className="text-button" onClick={onLoadNumpy}>预览离线 NumPy 示例</button>{preview ? <button className="modal-submit" onClick={onAccept}><Check size={15}/>确认蓝图并开始</button> : <button className="modal-submit" onClick={onGenerate} disabled={goal.trim().length < 12}><Crosshair size={16}/>{generationMessage.includes('生成中断')||generationMessage.includes('生成已取消')?'继续生成':'生成课程蓝图'}<ArrowRight size={15}/></button>}</>}</div>
+    <div className="modal-actions"><span>旧赛季会保留；示例无需 API，生成真实蓝图需要 Key。</span>{activating ? <span role="status">正在核对课程…</span> : busy ? <button className="text-button" onClick={onCancelGeneration}>取消生成</button> : <><button className="text-button" onClick={onLoadNumpy}>预览离线 NumPy 示例</button>{preview ? <button className="modal-submit" onClick={onAccept}><Check size={15}/>确认蓝图并开始</button> : <button className="modal-submit" onClick={onGenerate} disabled={goal.trim().length < 12}><Crosshair size={16}/>{generationMessage.includes('生成中断')||generationMessage.includes('生成已取消')||generationMessage.includes('服务器草稿已恢复')?'继续生成':'生成课程蓝图'}<ArrowRight size={15}/></button>}</>}</div>
   </section></div>;
 }
 

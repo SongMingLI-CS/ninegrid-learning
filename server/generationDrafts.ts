@@ -31,6 +31,10 @@ export function mountGenerationDraftRoutes(app: Express, { pool }: { pool: Pool 
   app.get('/api/generation-drafts', async (req, res, next) => {
     try {
       res.set('Cache-Control', 'private, no-store');
+      const expected = req.get('x-expected-user-id');
+      if (expected !== undefined && expected !== ownerOf(req)) {
+        res.status(409).json({ code: 'ACCOUNT_CHANGED', error: '登录账号已变更，请重新读取草稿。' }); return;
+      }
       await pool.query("DELETE FROM generation_drafts WHERE owner_user_id=$1 AND expires_at <= now() AND status <> 'activated'", [ownerOf(req)]);
       const result = await pool.query<DraftRow>(`SELECT * FROM generation_drafts
         WHERE owner_user_id=$1 AND status<>'activated' AND expires_at>now()
@@ -94,6 +98,9 @@ export function mountGenerationDraftRoutes(app: Express, { pool }: { pool: Pool 
   });
 
   app.patch('/api/generation-drafts/:id', async (req, res, next) => {
+    if (req.body?.expectedUserId !== undefined && req.body.expectedUserId !== ownerOf(req)) {
+      res.status(409).json({ code: 'ACCOUNT_CHANGED', error: '登录账号已变更，请重新读取草稿。' }); return;
+    }
     if (!validId(req.params.id)) { res.status(400).json({ code: 'INVALID_DRAFT' }); return; }
     if (jsonBytes(req.body) > MAX_DRAFT_BYTES) { res.status(413).json({ code: 'DRAFT_TOO_LARGE', error: '课程草稿超过 2 MB 限额。请减少材料或拆成更小课程。' }); return; }
     if (!Number.isSafeInteger(req.body?.revision) || req.body.revision < 1) { res.status(400).json({ code: 'DRAFT_REVISION_REQUIRED', error: '更新草稿必须携带有效 revision。请重新读取草稿后重试。' }); return; }

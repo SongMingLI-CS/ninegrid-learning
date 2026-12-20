@@ -245,3 +245,33 @@
   .banner-progress .banner-edit:only-of-type { grid-column: 1 / -1; justify-content: center; }
   .section-switcher .section-controls { flex-wrap: wrap; }
 }
+
+/* Keep the course editor usable while resuming a saved goal on small screens. */
+.goal-modal .modal-heading p, .goal-modal .form-field > span,
+.goal-modal .form-field > span small, .goal-modal .field-hint,
+.goal-modal .modal-actions > span, .goal-modal .model-connection summary {
+  font-size: 13px;
+  line-height: 1.55;
+}
+.goal-modal .form-field input, .goal-modal .form-field select, .goal-modal .form-field textarea,
+.goal-modal .modal-actions button, .goal-modal .modal-topline button {
+  min-height: 42px;
+  font-size: 14px;
+}
+.goal-modal .modal-topline button { min-width: 42px; }
+.goal-modal .form-field > span { flex-wrap: wrap; gap: 3px 7px; }
+.goal-modal .form-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.goal-modal .modal-actions { flex-wrap: wrap; }
+.goal-modal .modal-actions > span { flex-basis: 100%; max-width: none; }
+.goal-modal .modal-actions button { padding: 8px 12px; }
+.goal-modal .modal-actions .text-button { border: 1px solid #40514d; border-radius: 4px; }
+.goal-modal .form-field textarea { min-height: 102px; }
+.goal-modal .field-hint, .goal-modal .modal-actions > span { color: #a1b4ad; }
+.goal-modal .field-hint.field-error { color: #ffb3a7; }
+@media (max-width: 700px) {
+  .goal-modal .form-field input, .goal-modal .form-field select, .goal-modal .form-field textarea { font-size: 16px; }
+  .goal-modal .modal-actions button { width: 100%; justify-content: center; }
+}
+@media (max-width: 520px) {
+  .goal-modal .form-columns { grid-template-columns: minmax(0, 1fr); gap: 0; }
+}

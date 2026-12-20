@@ -281,6 +281,110 @@ describe('NumPy learning flow in the interface', () => {
     return { calls, draft };
   }
 
+  function draftListFixture() {
+    const { calls, draft } = previewFixture();
+    const prior = globalThis.fetch;
+    const partial = {
+      id: '00000000-0000-4000-8000-000000000003', revision: 2, status: 'partial', batches: {}, rulesVersion: 4,
+      input: { goal: '继续学习集合与映射，写出一个计数工具', level: '零基础', days: 7, dailyMinutes: 30, ultimateReward: '可运行的计数工具' },
+      progress: { completedTasks: 3, totalTasks: 8 },
+    };
+    const inactive = { ...draft, id: '00000000-0000-4000-8000-000000000004', status: 'activated' };
+    const resume = vi.fn((_data: Record<string, unknown>) => Promise.resolve(Response.json({ error: '测试暂停' }, { status: 409 })));
+    const patches: string[] = [];
+    const owners: string[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/generation-drafts') {
+        if (init?.method === 'POST') return resume(JSON.parse(String(init.body)));
+        owners.push(new Headers(init?.headers).get('x-expected-user-id') ?? '');
+        return Response.json({ drafts: [draft, inactive, partial] });
+      }
+      if (init?.method === 'PATCH' && url.startsWith('/api/generation-drafts/')) {
+        patches.push(url);
+        return Response.json({ error: '不应更新其他草稿' }, { status: 409 });
+      }
+      return prior(input, init);
+    });
+    return { draft, calls, partial, resume, patches, owners };
+  }
+
+  async function pickSaved(id: string) {
+    const picker = await screen.findByRole('combobox', { name: '选择生成草稿' });
+    expect(within(picker).getAllByRole('option')).toHaveLength(2);
+    fireEvent.change(picker, { target: { value: id } });
+    fireEvent.click(screen.getByRole('button', { name: '恢复生成草稿' }));
+    return within(screen.getByRole('dialog'));
+  }
+
+  it('resumes the selected saved input exactly without inventing language, materials or artifact fields', async () => {
+    const { partial, resume, owners } = draftListFixture();
+    render(<App/>);
+    const dialog = await pickSaved(partial.id);
+    expect(owners).toEqual(['learner-1']);
+    expect(dialog.getByDisplayValue(partial.input.goal)).toBeTruthy();
+    expect(dialog.getByText(/3 项任务已保存/)).toBeTruthy();
+    const submit = dialog.getByRole('button', { name: /继续生成|生成课程蓝图/ });
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+    await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
+    expect(resume.mock.calls[0][0]).toEqual({ draftId: partial.id, expectedUserId: 'learner-1', rulesVersion: 4, input: partial.input });
+  });
+
+  it('starts a different input after editing the recovered budget without attaching the old draft id', async () => {
+    const { partial, resume } = draftListFixture();
+    render(<App/>);
+    const dialog = await pickSaved(partial.id);
+    fireEvent.change(dialog.getByDisplayValue('30'), { target: { value: '45' } });
+    fireEvent.click(dialog.getByRole('button', { name: /继续生成|生成课程蓝图/ }));
+    await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
+    expect(resume.mock.calls[0][0]).not.toHaveProperty('draftId');
+    expect(resume.mock.calls[0][0]).toMatchObject({ input: { dailyMinutes: 45 } });
+  });
+
+  it('can switch back to the correct finished preview without carrying over partial progress', async () => {
+    const { draft, partial, calls } = draftListFixture();
+    render(<App/>);
+    const first = await pickSaved(partial.id);
+    fireEvent.click(first.getByRole('button', { name: '关闭' }));
+    const second = await pickSaved(draft.id);
+    expect(second.getByText(draft.finalCampaign.title)).toBeTruthy();
+    fireEvent.click(second.getByRole('button', { name: '确认蓝图并开始' }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].url).toBe('/api/generation-drafts/' + draft.id + '/activate');
+    expect(await screen.findByRole('button', { name: '恢复生成草稿' })).toBeTruthy();
+    expect(screen.queryByRole('combobox', { name: '选择生成草稿' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '恢复生成草稿' }));
+    expect(screen.getByDisplayValue(partial.input.goal)).toBeTruthy();
+  });
+
+  it('does not accept a different draft in the resume response or patch that draft', async () => {
+    const { draft, partial, resume, patches } = draftListFixture();
+    resume.mockResolvedValueOnce(Response.json({ draft }));
+    render(<App/>);
+    const dialog = await pickSaved(partial.id);
+    fireEvent.click(dialog.getByRole('button', { name: /继续生成|生成课程蓝图/ }));
+    expect(await dialog.findByText(/生成中断.*草稿与请求不一致/)).toBeTruthy();
+    expect(screen.queryByText(draft.finalCampaign.title)).toBeNull();
+    expect(patches).toEqual([]);
+  });
+
+  it('ignores a late response after cancelling even if the transport resolves successfully', async () => {
+    const { draft, partial, resume, patches } = draftListFixture();
+    let finish!: (response: Response) => void;
+    resume.mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+    render(<App/>);
+    const dialog = await pickSaved(partial.id);
+    fireEvent.click(dialog.getByRole('button', { name: /继续生成|生成课程蓝图/ }));
+    await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
+    expect((screen.getByRole('button', { name: '恢复生成草稿' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(dialog.getByRole('button', { name: '取消生成' }));
+    finish(Response.json({ draft: { ...partial, status: 'awaiting-confirmation', finalCampaign: draft.finalCampaign } }));
+    expect(await dialog.findByText(/生成中断.*生成已取消/)).toBeTruthy();
+    expect(screen.queryByText(draft.finalCampaign.title)).toBeNull();
+    expect(patches).toEqual([]);
+  });
+
   it('uses the same confirmed storage status in the account header, list and task detail', async () => {
     previewFixture();
     render(<App/>);
