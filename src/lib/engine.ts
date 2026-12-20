@@ -1,6 +1,6 @@
 import type { Campaign, CampaignSnapshot, DailySchedule, Evaluation, LearningState, LessonContent, RewardBundle, Task, TaskAttempt, TaskProgress } from '../../shared/types';
 import { evaluationSchema, lessonContentSchema } from '../../shared/schema';
-import { BRANCH_CHAIN_COMPLETION_COINS, chainCompletionCoins, EFFECTIVE_REVIEW_COINS, LEARNING_COIN_RATE_PER_MINUTE, STAGE_COMPLETION_COINS, VERIFIED_SEASON_COMPLETION_COINS } from '../../shared/economy';
+import { BRANCH_CHAIN_COMPLETION_COINS, chainCompletionCoins, LEARNING_COIN_RATE_PER_MINUTE, STAGE_COMPLETION_COINS, VERIFIED_SEASON_COMPLETION_COINS } from '../../shared/economy';
 
 export function getTasks(campaign: Campaign): Task[] { return campaign.stages.flatMap(stage => stage.tasks); }
 
@@ -9,8 +9,10 @@ function stageGateIds(stage: Campaign['stages'][number]): string[] {
   return stage.mainlineTaskIds ?? stage.tasks.filter(task => (task.track ?? 'main') === 'main').map(task => task.id);
 }
 
-export function getRewardIdempotencyKey(campaignId: string, kind: 'mission' | 'verification' | 'chain' | 'stage' | 'season', ownerId: string): string {
-  const scope = kind === 'mission' || kind === 'verification' ? `task-${ownerId}` : kind === 'chain' ? `chain-${ownerId}` : kind === 'stage' ? `stage-${ownerId}` : 'season';
+export function getRewardIdempotencyKey(campaignId: string, kind: 'mission' | 'verification' | 'chain' | 'stage' | 'season', ownerId: string,
+    verificationOwner: 'task' | 'chain' | 'stage' = 'task'): string {
+  const ownerType = kind === 'verification' ? verificationOwner : kind === 'mission' ? 'task' : kind;
+  const scope = kind === 'season' ? 'season' : `${ownerType}-${ownerId}`;
   const rawKey = `campaign-${campaignId}-${scope}-${kind}`.replace(/[^\p{L}\p{N}_-]/gu, '-');
   let hash = 2166136261;
   for (const char of rawKey) hash = Math.imul(hash ^ char.codePointAt(0)!, 16777619);
@@ -30,9 +32,17 @@ export function isTaskUnlocked(campaign: Campaign, progress: LearningState['prog
     && [...task.prerequisites, ...(task.unlockAfter ?? [])].every(completed);
 }
 
+export function orderedReviews(reviews: LearningState['reviews']) {
+  return reviews.slice().sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt)
+    || (a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0));
+}
+
 export function buildDailySchedule(campaign: Campaign, progress: LearningState['progress'], reviews: LearningState['reviews'], date: string, adjustment?: 'half' | 'more' | 'skip-known' | 'too-hard'): DailySchedule {
   const budget = Math.max(1, Math.floor(campaign.dailyMinutes * (adjustment === 'half' ? 0.5 : adjustment === 'more' ? 1.5 : 1)));
-  const due = reviews.filter(card => Date.parse(card.dueAt) <= Date.parse(`${date}T23:59:59.999Z`));
+  // The schedule is a local calendar day. The next midnight can be 23 or 25 hours away.
+  const tomorrow = new Date(date + 'T00:00:00');
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const due = orderedReviews(reviews).filter(card => Date.parse(card.dueAt) < tomorrow.getTime());
   const reviewIds = new Set(due.map(card => card.taskId));
   const tasks = getTasks(campaign);
   const ready = tasks.filter(task => progress[task.id]?.status !== 'completed' && isTaskUnlocked(campaign, progress, task.id));
@@ -69,8 +79,14 @@ export function getTaskReward(task: Task): RewardBundle {
   return { xp: task.xp, coins: Math.floor(task.minutes * LEARNING_COIN_RATE_PER_MINUTE), items: task.reward?.items ?? item };
 }
 
-function applyReward(state: LearningState, task: Task, reward: RewardBundle, kind: 'mission' | 'verification' | 'chain' | 'stage' | 'season', now: Date, ownerId = task.id): LearningState {
-  const idempotencyKey = getRewardIdempotencyKey(state.campaign.id, kind, kind === 'mission' || kind === 'verification' ? task.id : ownerId);
+function applyReward(state: LearningState, task: Task, reward: RewardBundle, kind: 'mission' | 'verification' | 'chain' | 'stage' | 'season', now: Date, ownerId = task.id,
+    verificationOwner: 'task' | 'chain' | 'stage' = 'task'): LearningState {
+  const idempotencyKey = getRewardIdempotencyKey(state.campaign.id, kind, ownerId, verificationOwner);
+  if (kind === 'verification') {
+    const baseKind = verificationOwner === 'task' ? 'mission' : verificationOwner;
+    const base = getRewardIdempotencyKey(state.campaign.id, baseKind, ownerId);
+    if (state.rewardLedger?.some(entry => entry.idempotencyKey === base && entry.reward.items.length > 0)) return state;
+  }
   if ((state.rewardLedger ?? []).some(entry => entry.idempotencyKey === idempotencyKey)) return state;
   const entry = { id: `reward-${idempotencyKey}`.slice(0, 128), campaignId: state.campaign.id, taskId: task.id, at: timestamp(now), reward, kind, idempotencyKey };
   const inventory = { ...(state.inventory ?? {}) };
@@ -190,8 +206,7 @@ export function markSelfChecked(state: LearningState, taskId: string): LearningS
   const [, progress] = taskAndProgress(state, taskId);
   assertEditable(progress);
   if (progress.evidence.trim().length < 20) throw new Error('提交至少 20 个字符的答案或成果后再做自我检查');
-  const { evaluation: _evaluation, verification: _verification, ...rest } = progress;
-  return replaceProgress(state, taskId, { ...rest, selfChecked: true });
+  return replaceProgress(state, taskId, { ...clearEvaluation(progress), selfChecked: true });
 }
 
 export function completeTask(state: LearningState, taskId: string, verification: 'self' | 'ai', now = new Date()): LearningState {
@@ -202,10 +217,20 @@ export function completeTask(state: LearningState, taskId: string, verification:
     const verificationItems = getTaskReward(task).items;
     if (verificationItems.length) promoted = applyReward(promoted, task, { xp: 0, coins: 0, items: verificationItems }, 'verification', now);
     const ids = new Set(getTasks(promoted.campaign).filter(item => promoted.progress[item.id]?.status === 'completed').map(item => item.id));
-    const ownerStage=promoted.campaign.stages.find(stage=>stage.tasks.some(item=>item.id===taskId));
-    if(ownerStage){
-      for(const chain of ownerStage.chains??[]) if(chain.taskIds.every(id=>ids.has(id)&&promoted.progress[id]?.verification==='ai')&&chain.completionReward?.items.length){promoted=applyReward(promoted,task,{xp:0,coins:0,items:chain.completionReward.items},'verification',now,`chain-${chain.id}`);}
-      if(stageGateIds(ownerStage).every(id=>ids.has(id)&&promoted.progress[id]?.verification==='ai')&&ownerStage.reward?.items.length)promoted=applyReward(promoted,task,{xp:0,coins:0,items:ownerStage.reward.items},'verification',now,`stage-${ownerStage.id}`);
+    const ownerStage = promoted.campaign.stages.find(stage => stage.tasks.some(item => item.id === taskId));
+    if (ownerStage) {
+      const verified = (id: string) => ids.has(id) && promoted.progress[id]?.verification === 'ai';
+      for (const chain of ownerStage.chains ?? []) {
+        if (chain.taskIds.includes(taskId) && chain.taskIds.every(verified) && chain.completionReward?.items.length) {
+          promoted = applyReward(promoted, task, { xp: 0, coins: 0, items: chain.completionReward.items },
+            'verification', now, chain.id, 'chain');
+        }
+      }
+      const gates = stageGateIds(ownerStage);
+      if (gates.includes(taskId) && gates.every(verified) && ownerStage.reward?.items.length) {
+        promoted = applyReward(promoted, task, { xp: 0, coins: 0, items: ownerStage.reward.items },
+          'verification', now, ownerStage.id, 'stage');
+      }
     }
     const allMainlineAiVerified = promoted.campaign.stages.every(stage => stageGateIds(stage).every(id => ids.has(id) && promoted.progress[id]?.verification === 'ai'));
     if (allMainlineAiVerified) promoted = applyReward(promoted, task, { xp: 500, coins: VERIFIED_SEASON_COMPLETION_COINS, items: [] }, 'season', now, promoted.campaign.id);

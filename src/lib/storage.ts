@@ -6,9 +6,13 @@ import { createProgressForCampaign, getRewardIdempotencyKey } from './engine';
 const STORAGE_KEY = 'ninegrid.learning.v1';
 let storageKey = STORAGE_KEY;
 
+export function isStorageOwner(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z0-9-]{1,64}$/.test(value);
+}
+
 export function setStorageScope(userId?: string): void {
   if (!userId) { storageKey = STORAGE_KEY; return; }
-  if (!/^[a-zA-Z0-9-]{1,64}$/.test(userId)) throw new Error('账号标识无效');
+  if (!isStorageOwner(userId)) throw new Error('账号标识无效');
   storageKey = `${STORAGE_KEY}.user.${userId}`;
 }
 
@@ -17,6 +21,14 @@ export function createInitialState(): LearningState {
   const campaign = structuredClone(DEMO_CAMPAIGN);
   const progress = createProgressForCampaign(campaign);
   return learningStateSchema.parse({ version: 2, campaign, progress, reviews: [], notes: {}, content: {}, contentHistory: {}, attempts: {}, schedules: {}, history: [], wallet: { currency: 'learning-coin', balance: 0 }, inventory: {}, rewardLedger: [], gridOutcomes: {}, dailyAdjustments: {}, knownTasks: {} });
+}
+
+// A corrupt guest archive cannot be exported through the schema parser.
+export function rawGuestBackup(): string {
+  if (storageKey !== STORAGE_KEY) throw new Error('当前无法读取访客存档。');
+  const raw = window.localStorage.getItem(STORAGE_KEY);
+  if (raw === null) throw new Error('未找到可导出的旧存档。');
+  return raw;
 }
 
 export function loadState(): LearningState {
@@ -70,7 +82,8 @@ export function importState(raw: string): LearningState {
       const legacy = chains.find(chain => entry.idempotencyKey === `${campaign.id}-${chain.id}-${entry.taskId}-chain`.replace(/[^\p{L}\p{N}_-]/gu, '-').slice(0, 120));
       ownerId = (legacy ?? (chains.length === 1 ? chains[0] : undefined))?.id ?? ownerId;
     }
-    const key = ['mission', 'verification', 'chain', 'stage', 'season'].includes(entry.kind)
+    // Verification entries can belong to a chain or stage. The trigger task is not their owner.
+    const key = ['mission', 'chain', 'stage', 'season'].includes(entry.kind)
       ? getRewardIdempotencyKey(campaign.id, entry.kind as 'mission' | 'verification' | 'chain' | 'stage' | 'season', ownerId)
       : entry.idempotencyKey;
     return { ...entry, campaignId: campaign.id, canonicalKey: key };

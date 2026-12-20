@@ -13,6 +13,7 @@ import { mountArchiveRoutes, persistEvaluation } from '../server/archive';
 import { mountAttachmentRoutes } from '../server/attachments';
 import { mountGenerationDraftRoutes } from '../server/generationDrafts';
 import { COLLECTION_CATALOG, CATALOG_RARITY_COUNTS } from '../shared/catalog';
+import { exportState, importState } from '../src/lib/storage';
 import { DEMO_CAMPAIGN } from '../src/lib/demo';
 import { NUMPY_DEMO_CAMPAIGN } from '../src/lib/numpyDemo';
 import { createProgressForCampaign } from '../src/lib/engine';
@@ -29,12 +30,23 @@ async function fixture() {
   await pool.query("CREATE TABLE seasons (id uuid PRIMARY KEY, owner_user_id uuid NOT NULL, campaign_id text NOT NULL, title text NOT NULL, revision integer NOT NULL DEFAULT 1, state jsonb NOT NULL, lifecycle_status text NOT NULL DEFAULT 'active', created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), UNIQUE(owner_user_id,campaign_id))");
   await pool.query('CREATE TABLE user_current_seasons(user_id uuid PRIMARY KEY,season_id uuid,revision integer NOT NULL DEFAULT 1,updated_at timestamptz NOT NULL DEFAULT now())');
   await pool.query('CREATE TABLE reward_ledger (id uuid PRIMARY KEY, user_id uuid NOT NULL, season_id uuid NOT NULL, task_id text NOT NULL, kind text NOT NULL, idempotency_key text NOT NULL, reward jsonb NOT NULL, economy_version text NOT NULL DEFAULT \'2026-10-v1\', created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(user_id,idempotency_key))');
+  await pool.query(`CREATE TABLE review_receipts (
+    user_id uuid NOT NULL, operation_id uuid NOT NULL, season_id uuid NOT NULL, task_id text NOT NULL,
+    review_number integer NOT NULL, request_hash text NOT NULL, confirmed_at timestamptz NOT NULL,
+    due_at timestamptz NOT NULL, credited_coins bigint NOT NULL, reward_entry_id uuid, accepted_revision integer NOT NULL,
+    PRIMARY KEY (user_id,operation_id), UNIQUE (season_id,task_id,review_number))`);
   await pool.query('CREATE TABLE wallets (user_id uuid NOT NULL, currency text NOT NULL, balance bigint NOT NULL DEFAULT 0, PRIMARY KEY(user_id,currency))');
   await pool.query('CREATE TABLE inventory_items (user_id uuid NOT NULL, item_id text NOT NULL, definition jsonb NOT NULL, quantity integer NOT NULL DEFAULT 0, acquired_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(user_id,item_id))');
   await pool.query('CREATE TABLE inventory_acquisitions (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),user_id uuid NOT NULL,item_id text NOT NULL,quantity integer NOT NULL,source_type text NOT NULL,source_id text NOT NULL,season_id uuid,task_id text,created_at timestamptz NOT NULL DEFAULT now())');
   await pool.query('CREATE TABLE season_collectibles (season_id uuid PRIMARY KEY,owner_user_id uuid NOT NULL,item_id text NOT NULL,reward_key text NOT NULL,definition jsonb NOT NULL,final_task_id text NOT NULL,gate_task_ids text[] NOT NULL,reward_version integer NOT NULL DEFAULT 1,claimed_at timestamptz,evidence_sha256 text,created_at timestamptz NOT NULL DEFAULT now())');
   await pool.query('CREATE TABLE season_collectible_claims (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),owner_user_id uuid NOT NULL,season_id uuid NOT NULL,reward_key text NOT NULL,item_id text NOT NULL,evidence_sha256 text NOT NULL,reward_version integer NOT NULL DEFAULT 1,claimed_at timestamptz NOT NULL DEFAULT now(),UNIQUE(owner_user_id,reward_key),UNIQUE(owner_user_id,season_id))');
   await pool.query('CREATE TABLE inventory_item_preferences (user_id uuid NOT NULL,item_id text NOT NULL,is_locked boolean NOT NULL DEFAULT false,is_showcased boolean NOT NULL DEFAULT false,showcase_order smallint NOT NULL DEFAULT 0,updated_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(user_id,item_id))');
+  await pool.query(`CREATE TABLE trade_cancellations (
+    user_id uuid NOT NULL, operation_id uuid NOT NULL, kind text NOT NULL,
+    cancelled_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (user_id, operation_id))`);
+  await pool.query(`CREATE TABLE economy_operations (
+    user_id uuid NOT NULL, operation_id uuid NOT NULL, kind text NOT NULL, request_hash text NOT NULL, result jsonb NOT NULL,
+    pool_version text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(user_id,operation_id))`);
   await pool.query('CREATE TABLE inventory_sales (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),user_id uuid NOT NULL,operation_id uuid NOT NULL,items jsonb NOT NULL,coins bigint NOT NULL CHECK(coins>0),request_hash text,economy_version text NOT NULL DEFAULT \'2026-10-v1\',created_at timestamptz NOT NULL DEFAULT now(),UNIQUE(user_id,operation_id))');
   await pool.query('CREATE TABLE task_evaluations (id uuid PRIMARY KEY, owner_user_id uuid NOT NULL, season_id uuid NOT NULL, task_id text NOT NULL, evidence_sha256 text NOT NULL, evaluation jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(owner_user_id,season_id,task_id,evidence_sha256))');
   await pool.query("CREATE TABLE legacy_imports (id uuid PRIMARY KEY, owner_user_id uuid NOT NULL, source_sha256 text NOT NULL, season_ids uuid[] NOT NULL DEFAULT '{}', imported_at timestamptz NOT NULL DEFAULT now(), UNIQUE(owner_user_id,source_sha256))");
@@ -67,6 +79,64 @@ describe('server-owned learning archives', () => {
     expect(COLLECTION_CATALOG.every(item => item.displayValue > item.sellPrice && item.imageKey && item.version === 2)).toBe(true);
   });
 
+  it('fences delayed purchases after an explicit cancel and returns the real result when commit wins', async () => {
+    const { app, pool, directory } = await fixture();
+    const owner = '00000000-0000-4000-8000-000000000001';
+    const other = '00000000-0000-4000-8000-000000000002';
+    const op = '80000000-0000-4000-8000-000000000011';
+    const late = '80000000-0000-4000-8000-000000000012';
+    const cancel = (id: string, expectedUserId = owner, kind = 'purchase') =>
+      request(app).post('/api/operations/' + id + '/cancel').send({ expectedUserId, kind });
+    const buy = (operationId: string) =>
+      request(app).post('/api/shop/purchase').send({ operationId, boxId: 'small-safe', quantity: 1 });
+    try {
+      await pool.query("INSERT INTO wallets(user_id,currency,balance) VALUES($1,'learning-coin',1000000)", [owner]);
+      await cancel(op, other).expect(409);
+      const stop = await cancel(op).expect(200);
+      expect(stop.body).toMatchObject({ status: 'cancelled', operationId: op, kind: 'purchase' });
+      expect((await cancel(op).expect(200)).body).toEqual(stop.body);
+      await cancel(op, owner, 'sale').expect(409);
+      expect((await buy(op).expect(409)).body.error).toBe('OPERATION_CANCELLED');
+      expect((await request(app).get('/api/operations/' + op + '?kind=purchase').expect(200)).body).toEqual(stop.body);
+      await request(app).get('/api/operations/' + op + '?kind=purchase').set('x-test-user', other).expect(404);
+      const committed = await buy(late).expect(201);
+      expect((await cancel(late).expect(200)).body.result).toEqual(committed.body.purchase);
+      expect(Number((await pool.query('SELECT balance FROM wallets WHERE user_id=$1', [owner])).rows[0].balance)).toBe(800000);
+    } finally {
+      await pool.end();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('confirms a single box debit and reuses its saved opening after response loss', async () => {
+    const { app, pool, directory } = await fixture();
+    const owner = '00000000-0000-4000-8000-000000000001';
+    const other = '00000000-0000-4000-8000-000000000002';
+    const purchase = { operationId: '80000000-0000-4000-8000-000000000001', boxId: 'small-safe', quantity: 1, expectedUserId: owner };
+    const opening = { ...purchase, operationId: '80000000-0000-4000-8000-000000000002' };
+    try {
+      await pool.query("INSERT INTO wallets(user_id,currency,balance) VALUES($1,'learning-coin',1000000)", [owner]);
+      await request(app).post('/api/shop/purchase').send({ ...purchase, expectedUserId: other }).expect(409);
+      await request(app).post('/api/shop/purchase').send({ ...purchase, economyVersion: 'obsolete' }).expect(409);
+      await request(app).post('/api/shop/purchase').send({ ...purchase, expectedTotal: 1 }).expect(409);
+      const bought = await request(app).post('/api/shop/purchase').send(purchase).expect(201);
+      const duplicate = await request(app).post('/api/shop/purchase').send(purchase).expect(200);
+      expect(duplicate.body).toMatchObject({ idempotent: true, purchase: bought.body.purchase });
+      await request(app).post('/api/shop/purchase').send({ ...purchase, quantity: 2 }).expect(409);
+      const opened = await request(app).post('/api/inventory/open').send(opening).expect(201);
+      const replay = await request(app).post('/api/inventory/open').send(opening).expect(200);
+      expect(replay.body.opening).toEqual(opened.body.opening);
+      const confirm = await request(app).get('/api/operations/' + opening.operationId + '?kind=open').expect(200);
+      expect(confirm.body.result).toEqual(opened.body.opening);
+      await request(app).get('/api/operations/' + opening.operationId + '?kind=open').set('x-test-user', other).expect(404);
+      expect(Number((await pool.query('SELECT balance FROM wallets WHERE user_id=$1', [owner])).rows[0].balance)).toBe(800000);
+      expect((await pool.query('SELECT operation_id FROM economy_operations WHERE user_id=$1', [owner])).rows).toHaveLength(2);
+    } finally {
+      await pool.end();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it('settles account warehouse sales atomically, honors lock, and deduplicates operation IDs', async () => {
     const { app, pool, directory } = await fixture();
     const owner = '00000000-0000-4000-8000-000000000001';
@@ -84,6 +154,17 @@ describe('server-owned learning archives', () => {
     const sale = () => request(app).post('/api/inventory/sell').set('x-test-user', owner).send({ operationId: op, items: [{ itemId: item.id, quantity: 1 }] });
     const first = await sale().expect(200);
     expect(first.body.sale.coins).toBe(item.sellPrice);
+    const lookup = (user: string, kind: string) =>
+      request(app).get('/api/operations/' + op + '?kind=' + kind).set('x-test-user', user);
+    const receipt = await lookup(owner, 'sale').expect(200);
+    expect(receipt.body).toMatchObject({ operationId: op, kind: 'sale', result: { operation_id: op, coins: item.sellPrice } });
+    expect(receipt.body.result.request_hash).toBeUndefined();
+    expect(receipt.headers['cache-control']).toContain('no-store');
+    await lookup(other, 'sale').expect(404);
+    await lookup(owner, 'unknown').expect(400);
+    await lookup(owner, 'purchase').expect(409);
+    await request(app).post('/api/shop/purchase').set('x-test-user', owner)
+      .send({ operationId: op, boxId: 'small-safe', quantity: 1 }).expect(409);
     const repeated = await sale(); expect(repeated.status, repeated.text).toBe(200); expect(repeated.body.idempotent).toBe(true);
     await request(app).post('/api/inventory/sell').set('x-test-user', owner).send({ operationId: '20000000-0000-4000-8000-000000000002', items: [{ itemId: item.id, quantity: 1 }] }).expect(409);
     const [held, wallet, sales, otherHeld] = await Promise.all([
@@ -149,7 +230,14 @@ describe('server-owned learning archives', () => {
       const evidence = 'I completed the final data cleaning project and checked its output against the acceptance criteria.';
       for (const task of learning.campaign.stages.flatMap(stage => stage.tasks)) {
         const taskEvidence = task.id === finalTaskId ? evidence : `Completed and verified prerequisite output for ${task.title}.`;
-        learning.progress[task.id] = { completedObjectives: task.objectives.map(objective => objective.id), evidence: taskEvidence, status: 'completed', verification: task.id === finalTaskId ? 'self' : 'ai', selfChecked: true, completedAt: new Date().toISOString(), ...(task.id === finalTaskId ? { evaluation: { passed: true, score: 92, feedback: 'Evidence supports the final project.', gaps: [], nextStep: 'Review the saved artifact.' }, evaluationSource: 'ai' as const, evaluationEvidence: evidence } : {}) };
+        const completedAt = new Date().toISOString();
+        learning.progress[task.id] = {
+          completedObjectives: task.objectives.map(objective => objective.id), evidence: taskEvidence,
+          status: 'completed', verification: task.id === finalTaskId ? 'self' : 'ai', selfChecked: true, completedAt,
+          evaluation: { passed: true, score: 92, feedback: 'Evidence supports the final project.', gaps: [], nextStep: 'Review the saved artifact.' },
+          evaluationSource: 'ai', evaluationEvidence: taskEvidence,
+        };
+        learning.reviews.push({ taskId: task.id, dueAt: completedAt, interval: 1, ease: 2.5, repetitions: 0, history: [] });
       }
       await pool.query('UPDATE seasons SET state=$1 WHERE id=$2', [JSON.stringify(learning), season.id]);
       await pool.query('INSERT INTO task_evaluations(id,owner_user_id,season_id,task_id,evidence_sha256,evaluation) VALUES($1,$2,$3,$4,$5,$6)', [randomUUID(), owner, season.id, finalTaskId, (await import('../server/archive')).evidenceHash(evidence), JSON.stringify({ passed: true, score: 92, feedback: 'Evidence supports the final project.', gaps: [], nextStep: 'Review the saved artifact.' })]);
@@ -205,6 +293,11 @@ describe('server-owned learning archives', () => {
     expect((await request(app).get('/api/seasons').set('x-test-user', owner)).body.seasons).toHaveLength(1);
     const other = '00000000-0000-4000-8000-000000000002';
     await request(app).get(`/api/seasons/${id}`).set('x-test-user', other).expect(404);
+    const unchanged = await request(app).get('/api/seasons/' + id + '?knownRevision=1').set('x-test-user', owner).expect(204);
+    expect(unchanged.text).toBe('');
+    expect(unchanged.headers['cache-control']).toContain('no-store');
+    await request(app).get('/api/seasons/' + id + '?knownRevision=1').set('x-test-user', other).expect(404);
+    await request(app).get('/api/seasons/' + id + '?knownRevision=-2').expect(400);
     const submitted = structuredClone(created.body.season.state) as LearningState;
     submitted.notes['python-response'] = 'saved remotely';
     submitted.wallet!.balance = 999;
@@ -213,11 +306,63 @@ describe('server-owned learning archives', () => {
     const updated = await request(app).put(`/api/seasons/${id}`).send({ revision: 1, state: submitted });
     expect(updated.status, JSON.stringify(updated.body)).toBe(200);
     expect(updated.body.season.state.notes['python-response']).toBe('saved remotely');
+    const newer = await request(app).get('/api/seasons/' + id + '?knownRevision=1').expect(200);
+    expect(newer.body.season.revision).toBe(2);
+    expect(newer.body.season.state.notes['python-response']).toBe('saved remotely');
+    await request(app).get('/api/seasons/' + id + '?knownRevision=2').expect(204);
     expect(updated.body.season.state.wallet.balance).toBe(0);
     expect(updated.body.season.state.progress['python-response'].status).toBe('idle');
     expect(updated.body.season.state.rewardLedger).toEqual([]);
     await request(app).put(`/api/seasons/${id}`).send({ revision: 1, state: submitted }).expect(409);
     await pool.end(); await rm(directory, { recursive: true, force: true });
+  });
+
+  it.each([
+    { rating: 3, length: 30, hintUsed: false, coins: 60000 },
+    { rating: 4, length: 29, hintUsed: false, coins: 0 },
+    { rating: 2, length: 30, hintUsed: false, coins: 0 },
+    { rating: 4, length: 30, hintUsed: true, coins: 0 },
+  ])('settles one review and protects it across replay, stale PUT and export ($rating, $length, $hintUsed)', async ({ rating, length, hintUsed, coins }) => {
+    const { app, pool, directory } = await fixture();
+    try {
+      const created = (await request(app).post('/api/seasons').send({ state: state() }).expect(201)).body.season;
+      const taskId = created.state.campaign.stages[0].tasks[0].id;
+      const evidence = setEvidence(created.state, taskId, '我完成了合成示例并能解释每一个步骤的输入、输出和观察结果。');
+      const before = completeTask(markSelfChecked(evidence, taskId), taskId, 'self', new Date('2020-01-01T00:00:00Z'));
+      await pool.query('UPDATE seasons SET state=$1 WHERE id=$2', [JSON.stringify(before), created.id]);
+      const url = `/api/seasons/${created.id}`;
+      const input = { taskId, revision: 1, rating, answer: '答'.repeat(length), hintUsed,
+        operationId: randomUUID(), expectedDueAt: before.reviews[0].dueAt, expectedHistoryCount: 0 };
+      const submit = (data: typeof input) => request(app).post(`${url}/reviews/settle`).send(data);
+      await submit({ ...input, expectedHistoryCount: 1 }).expect(409);
+      const first = (await submit(input).expect(200)).body;
+      expect(first.season.revision).toBe(2);
+      expect(first.season.state.wallet.balance).toBe(before.wallet!.balance + coins);
+      expect(first.reward.coins).toBe(coins);
+      const receiptUrl = `${url}/reviews/receipts/${input.operationId}`;
+      const receipt = (await request(app).get(receiptUrl).expect(200)).body.receipt;
+      expect(receipt).toEqual({ operationId: input.operationId, taskId, reviewNumber: 1,
+        dueAt: first.season.state.reviews[0].dueAt, acceptedRevision: 2, creditedCoins: coins });
+      await request(app).get(receiptUrl).set('x-test-user', randomUUID()).expect(404);
+      await request(app).get(`${url}/reviews/receipts/invalid`).expect(400);
+      const wallet = (await request(app).get('/api/wallet').expect(200)).body.wallets;
+      expect(wallet[0]?.balance ?? 0).toBe(coins);
+      expect((await submit(input).expect(200)).body.replayed).toBe(true);
+      expect((await submit({ ...input, answer: '不同'.repeat(20) }).expect(409)).body.error).toBe('OPERATION_MISMATCH');
+      const stale = { ...before, notes: { [taskId]: '可以保存新笔记，不能覆盖复习进度' } };
+      await request(app).put(url).send({ revision: 2, state: stale }).expect(200);
+      const saved = (await request(app).get(url).expect(200)).body.season;
+      expect(saved.revision).toBe(3);
+      const reopened = importState(exportState(saved.state));
+      expect(reopened.reviews[0].history).toEqual([expect.objectContaining({ rating, hintUsed, answer: input.answer })]);
+      expect(reopened.notes[taskId]).toBe(stale.notes[taskId]);
+      expect(reopened.rewardLedger?.filter(entry => entry.kind === 'review')).toHaveLength(coins ? 1 : 0);
+      expect(Number((await pool.query('SELECT balance FROM wallets')).rows[0]?.balance ?? 0)).toBe(coins);
+      expect((await pool.query('SELECT operation_id FROM review_receipts')).rows).toHaveLength(1);
+    } finally {
+      await pool.end();
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it('settles eligible self-check rewards once despite concurrent retries', async () => {
@@ -278,6 +423,9 @@ describe('server-owned learning archives', () => {
     const upgraded = await request(app).post(`/api/seasons/${id}/settle`).send({ revision: afterEvaluation.body.season.revision, taskId, verification: 'ai' }).expect(200);
     expect(upgraded.body.alreadyCompleted).toBe(false);
     expect(upgraded.body.season.state.progress[taskId].verification).toBe('ai');
+    await expect(persistEvaluation(pool, user, id, taskId, `${evidence}\n\n补充证据：\n${supplement.progress[taskId].supplementalEvidence}`,
+      { passed: false, score: 45, feedback: 'Delayed feedback.', gaps: [], nextStep: 'Retry.' })).rejects.toThrow('TASK_COMPLETED');
+    expect((await request(app).get(`/api/seasons/${id}`).expect(200)).body.season.revision).toBe(upgraded.body.season.revision);
     const ledgerAfter = await pool.query('SELECT id,kind FROM reward_ledger WHERE user_id=$1', [user]);
     expect(ledgerAfter.rows.length).toBeGreaterThanOrEqual(ledgerBefore.rows.length);
     expect(ledgerAfter.rows.filter((row: { kind: string }) => row.kind === 'mission').length).toBe(ledgerBefore.rows.filter((row: { kind: string }) => row.kind === 'mission').length);

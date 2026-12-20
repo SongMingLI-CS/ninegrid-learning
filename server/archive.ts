@@ -1,15 +1,25 @@
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import type { Express, Request } from 'express';
 import type { Pool } from 'pg';
+import { mountEconomyReceipts, tradeMismatch, tradeConflict } from './economyReceipts';
 import { COLLECTION_CATALOG } from '../shared/catalog';
-import { BOXES, CHALLENGES, ECONOMY_VERSION, EFFECTIVE_REVIEW_COINS, STAGE_COMPLETION_COINS, chainCompletionCoins, isStandardPoolEligible, learningCoinsForMinutes, poolExpectedRecovery, poolTotals, rarityBoxItem, validateEconomy, type BoxId, type ChallengeTier, type RewardPoolEntry } from '../shared/economy';
-import { evaluationSchema, learningStateSchema } from '../shared/schema';
+import { BOXES, CHALLENGES, ECONOMY_VERSION, reviewRewardCoins, STAGE_COMPLETION_COINS, chainCompletionCoins, isStandardPoolEligible, learningCoinsForMinutes, poolExpectedRecovery, poolTotals, rarityBoxItem, validateEconomy, type BoxId, type ChallengeTier, type RewardPoolEntry } from '../shared/economy';
+import { evaluationSchema, newEvaluationSchema, learningStateSchema } from '../shared/schema';
 import type { LearningState, TaskProgress } from '../shared/types';
 import type { Evaluation } from '../shared/types';
 import { completeTask, isTaskUnlocked, rateReview, recordGridOutcome } from '../src/lib/engine';
 
 type Row = { id: string; campaign_id: string; title: string; revision: number; state: LearningState; created_at: Date | string; updated_at: Date | string; lifecycle_status?: 'active'|'paused'|'archived' };
 type Options = { pool: Pool };
+
+async function passedEvaluation(client: import('pg').PoolClient, userId: string | undefined, seasonId: string,
+    taskId: string, hash: string): Promise<boolean> {
+  const result = await client.query(
+    'SELECT evaluation FROM task_evaluations WHERE owner_user_id=$1 AND season_id=$2 AND task_id=$3 AND evidence_sha256=$4',
+    [userId, seasonId, taskId, hash]);
+  const parsed = evaluationSchema.safeParse(result.rows[0]?.evaluation);
+  return parsed.success && parsed.data.passed && parsed.data.score >= 70;
+}
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ownerOf = (req: Request) => (req.session as typeof req.session & { userId?: string }).userId;
 const profileAvatars=new Set(['','/assets/avatars/field.svg','/assets/avatars/compass.svg','/assets/avatars/signal.svg']);
@@ -66,6 +76,8 @@ function stripClientAuthority(value: unknown, existing?: LearningState): unknown
   raw.wallet = existing?.wallet ?? { currency: 'learning-coin', balance: 0 };
   raw.inventory = existing?.inventory ?? {};
   raw.rewardLedger = existing?.rewardLedger ?? [];
+  // Only completion and review settlement may create or advance an account card.
+  raw.reviews = existing?.reviews ?? [];
   const safeProgress: Record<string, unknown> = {};
   for (const task of campaign.stages.flatMap((stage: any) => Array.isArray(stage.tasks) ? stage.tasks : [])) {
     const client = raw.progress?.[task.id];
@@ -118,13 +130,17 @@ function drawCatalogItem(pool: RewardPoolEntry[]) {
 }
 
 export function mountArchiveRoutes(app: Express, { pool }: Options): void {
+  mountEconomyReceipts(app, pool, ownerOf);
   app.get('/api/wallet', async (req, res, next) => {
     try {
       const [wallet, ledger] = await Promise.all([
         pool.query('SELECT currency,balance FROM wallets WHERE user_id=$1 ORDER BY currency', [ownerOf(req)]),
         pool.query('SELECT id,season_id,task_id,kind,idempotency_key,reward,economy_version,created_at FROM reward_ledger WHERE user_id=$1 ORDER BY created_at DESC LIMIT 500', [ownerOf(req)]),
       ]);
-      res.json({ wallets: wallet.rows, ledger: ledger.rows });
+      const wallets = wallet.rows.map(({ currency, balance }) => ({ currency, balance: Number(balance) }));
+      if (wallets.some(wallet => !Number.isSafeInteger(wallet.balance) || wallet.balance < 0))
+        throw new Error('INVALID_WALLET_BALANCE');
+      res.json({ wallets, ledger: ledger.rows });
     } catch (error) { next(error); }
   });
   app.get('/api/shop', async (req, res, next) => {
@@ -141,9 +157,17 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
     const { operationId, boxId, quantity } = req.body ?? {};
     if (typeof operationId !== 'string' || !idPattern.test(operationId) || !Object.hasOwn(BOXES, boxId) || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 20) { res.status(400).json({ error: 'INVALID_PURCHASE' }); return; }
     const box = BOXES[boxId as BoxId]; const total = box.price * quantity; const requestHash = createHash('sha256').update(JSON.stringify({ boxId, quantity, price: box.price, version: ECONOMY_VERSION })).digest('hex');
+    const mismatch = tradeMismatch(req.body, ownerOf(req), total);
+    if (mismatch) { res.status(409).json({ error: mismatch }); return; }
     const client = await pool.connect();
     try {
       await client.query('BEGIN'); await client.query('SELECT id FROM users WHERE id=$1 FOR UPDATE', [ownerOf(req)]);
+      const conflict = await tradeConflict(client, ownerOf(req), operationId, 'purchase');
+      if (conflict) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: conflict });
+        return;
+      }
       const existing = await client.query('SELECT request_hash,result FROM economy_operations WHERE user_id=$1 AND operation_id=$2', [ownerOf(req), operationId]);
       if (existing.rows[0]) { if (existing.rows[0].request_hash !== requestHash) { await client.query('ROLLBACK'); res.status(409).json({ error: 'IDEMPOTENCY_KEY_REUSED' }); return; } await client.query('COMMIT'); res.json({ purchase: existing.rows[0].result, idempotent: true }); return; }
       const debit = await client.query(`UPDATE wallets SET balance=balance-$1 WHERE user_id=$2 AND currency='learning-coin' AND balance >= $1 RETURNING balance`, [total, ownerOf(req)]);
@@ -163,9 +187,17 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
     const { operationId, boxId, quantity } = req.body ?? {};
     if (typeof operationId !== 'string' || !idPattern.test(operationId) || !Object.hasOwn(BOXES, boxId) || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 10) { res.status(400).json({ error: 'INVALID_OPENING' }); return; }
     const box = BOXES[boxId as BoxId]; const item = rarityBoxItem(box.id); const requestHash = createHash('sha256').update(JSON.stringify({ boxId, quantity, version: ECONOMY_VERSION })).digest('hex');
+    const mismatch = tradeMismatch(req.body, ownerOf(req));
+    if (mismatch) { res.status(409).json({ error: mismatch }); return; }
     const client = await pool.connect();
     try {
       await client.query('BEGIN'); await client.query('SELECT id FROM users WHERE id=$1 FOR UPDATE', [ownerOf(req)]);
+      const conflict = await tradeConflict(client, ownerOf(req), operationId, 'open');
+      if (conflict) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: conflict });
+        return;
+      }
       const existing = await client.query('SELECT request_hash,result FROM economy_operations WHERE user_id=$1 AND operation_id=$2', [ownerOf(req), operationId]);
       if (existing.rows[0]) { if (existing.rows[0].request_hash !== requestHash) { await client.query('ROLLBACK'); res.status(409).json({ error: 'IDEMPOTENCY_KEY_REUSED' }); return; } await client.query('COMMIT'); res.json({ opening: existing.rows[0].result, idempotent: true }); return; }
       const stock = await client.query('SELECT quantity FROM inventory_items WHERE user_id=$1 AND item_id=$2 FOR UPDATE', [ownerOf(req), item.itemId]);
@@ -335,14 +367,37 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
   app.post('/api/inventory/sell', async (req, res, next) => {
     const operationId = req.body?.operationId;
     const requested = req.body?.items;
-    if (typeof operationId !== 'string' || !/^[0-9a-f-]{36}$/i.test(operationId) || !Array.isArray(requested) || requested.length < 1 || requested.length > 155 || requested.some((item: any) => typeof item?.itemId !== 'string' || !Number.isSafeInteger(item.quantity) || item.quantity < 1 || item.quantity > 10000) || new Set(requested.map((item: any) => item.itemId)).size !== requested.length) { res.status(400).json({ error: 'INVALID_SALE' }); return; }
+    if (typeof operationId !== 'string' || !idPattern.test(operationId) || !Array.isArray(requested) || requested.length < 1 || requested.length > 155 || requested.some((item: any) => typeof item?.itemId !== 'string' || !Number.isSafeInteger(item.quantity) || item.quantity < 1 || item.quantity > 10000) || new Set(requested.map((item: any) => item.itemId)).size !== requested.length) { res.status(400).json({ error: 'INVALID_SALE' }); return; }
     const requestHash=createHash('sha256').update(JSON.stringify(requested.map((item:any)=>({itemId:item.itemId,quantity:item.quantity})).sort((a:any,b:any)=>a.itemId.localeCompare(b.itemId)))).digest('hex');
+    const mismatch = tradeMismatch({ expectedUserId: req.body.expectedUserId, economyVersion: req.body.economyVersion }, ownerOf(req));
+    if (mismatch) { res.status(409).json({ error: mismatch }); return; }
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
       await client.query('SELECT id FROM users WHERE id=$1 FOR UPDATE', [ownerOf(req)]);
-      const already = await client.query('SELECT operation_id,items,coins,created_at,request_hash FROM inventory_sales WHERE user_id=$1 AND operation_id=$2', [ownerOf(req), operationId]);
-      if (already.rows[0]) { if(already.rows[0].request_hash&&already.rows[0].request_hash!==requestHash){await client.query('ROLLBACK');res.status(409).json({error:'IDEMPOTENCY_KEY_REUSED'});return;} await client.query('COMMIT'); res.json({ sale: already.rows[0], idempotent: true }); return; }
+      const conflict = await tradeConflict(client, ownerOf(req), operationId, 'sale');
+      if (conflict) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: conflict });
+        return;
+      }
+      const already = await client.query('SELECT operation_id,items,coins,created_at,economy_version,request_hash FROM inventory_sales WHERE user_id=$1 AND operation_id=$2', [ownerOf(req), operationId]);
+      if (already.rows[0]) {
+        const { request_hash: originalHash, ...sale } = already.rows[0];
+        const matches = originalHash ? originalHash === requestHash :
+          Array.isArray(sale.items) && sale.items.length === requested.length &&
+          requested.every((line: { itemId: string; quantity: number }) =>
+            sale.items.some((prior: { itemId: string; quantity: number }) =>
+              prior.itemId === line.itemId && prior.quantity === line.quantity));
+        if (!matches || tradeMismatch(req.body, ownerOf(req), Number(sale.coins))) {
+          await client.query('ROLLBACK');
+          res.status(409).json({ error: matches ? 'QUOTE_CHANGED' : 'IDEMPOTENCY_KEY_REUSED' });
+          return;
+        }
+        await client.query('COMMIT');
+        res.json({ sale, idempotent: true });
+        return;
+      }
       const items = [] as Array<{ itemId: string; name: string; quantity: number; unitPrice: number; total: number }>;
       let total = 0;
       for (const requestedItem of requested as Array<{ itemId: string; quantity: number }>) {
@@ -356,6 +411,11 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
         items.push({ itemId: definition.id, name: definition.name, quantity: requestedItem.quantity, unitPrice: definition.sellPrice, total: line });
       }
       if (!Number.isSafeInteger(total) || total <= 0) { await client.query('ROLLBACK'); res.status(422).json({ error: 'INVALID_SALE_TOTAL' }); return; }
+      if (tradeMismatch(req.body, ownerOf(req), total)) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: 'QUOTE_CHANGED' });
+        return;
+      }
       for (const item of items) await client.query('UPDATE inventory_items SET quantity=quantity-$1 WHERE user_id=$2 AND item_id=$3', [item.quantity, ownerOf(req), item.itemId]);
       const credited=await client.query(`INSERT INTO wallets(user_id,currency,balance) VALUES($1,'learning-coin',$2)
         ON CONFLICT(user_id,currency) DO UPDATE SET balance=wallets.balance+EXCLUDED.balance WHERE wallets.balance <= 9007199254740991-EXCLUDED.balance RETURNING balance`, [ownerOf(req), total]);
@@ -518,10 +578,24 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
 
   app.get('/api/seasons/:id', async (req, res, next) => {
     if (!idPattern.test(req.params.id)) { res.status(404).json({ error: 'NOT_FOUND' }); return; }
+    res.set('Cache-Control', 'private, no-store');
+    const revision = req.query.knownRevision;
+    if (revision !== undefined && (typeof revision !== 'string' || !/^[1-9]\d{0,9}$/.test(revision) || Number(revision) > 2147483647)) {
+      res.status(400).json({ error: 'INVALID_REVISION' });
+      return;
+    }
     try {
-      const result = await pool.query<Row>('SELECT id,campaign_id,title,revision,state,created_at,updated_at,lifecycle_status FROM seasons WHERE id = $1 AND owner_user_id = $2', [req.params.id, ownerOf(req)]);
-      if (!result.rows[0]) { res.status(404).json({ error: 'NOT_FOUND' }); return; }
-      res.json({ season: publicSeason(result.rows[0]) });
+      // Keep ownership, revision and payload in one database snapshot. An unchanged
+      // archive does not need to send its JSONB document to Node or the browser.
+      const known = revision === undefined ? null : Number(revision);
+      const result = await pool.query<Row>(
+        `SELECT id,campaign_id,title,revision,CASE WHEN revision = $3::integer THEN NULL ELSE state END AS state,
+                created_at,updated_at,lifecycle_status
+           FROM seasons WHERE id = $1 AND owner_user_id = $2`, [req.params.id, ownerOf(req), known]);
+      const season = result.rows[0];
+      if (!season) { res.status(404).json({ error: 'NOT_FOUND' }); return; }
+      if (known !== null && known === season.revision) { res.status(204).end(); return; }
+      res.json({ season: publicSeason(season) });
     } catch (error) { next(error); }
   });
 
@@ -536,10 +610,20 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
       if (old.lifecycle_status !== 'active') { await client.query('ROLLBACK'); res.status(409).json({ error: old.lifecycle_status === 'paused' ? 'SEASON_PAUSED' : 'ARCHIVED_SEASON_READ_ONLY' }); return; }
       if (old.revision !== req.body.revision) { await client.query('ROLLBACK'); res.status(409).json({ error: 'REVISION_CONFLICT', revision: old.revision, season: publicSeason(old) }); return; }
       if (req.body?.state?.campaign?.id !== old.campaign_id) { await client.query('ROLLBACK'); res.status(400).json({ error: 'CAMPAIGN_IMMUTABLE' }); return; }
+      if (!learningStateSchema.safeParse(old.state).success) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: 'ARCHIVE_REPAIR_REQUIRED' });
+        return;
+      }
       const parsed = learningStateSchema.safeParse(stripClientAuthority(req.body?.state, old.state));
       if (!parsed.success) { await client.query('ROLLBACK'); res.status(400).json({ error: 'INVALID_ARCHIVE' }); return; }
       if (parsed.data.campaign.id !== old.campaign_id) { await client.query('ROLLBACK'); res.status(400).json({ error: 'CAMPAIGN_IMMUTABLE' }); return; }
       const state = withoutClientAuthority(parsed.data, old.state);
+      if (!learningStateSchema.safeParse(state).success) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: 'ARCHIVE_REPAIR_REQUIRED' });
+        return;
+      }
       const result = await client.query<Row>(`UPDATE seasons SET title=$1,state=$2,revision=revision+1,updated_at=now()
         WHERE id=$3 AND owner_user_id=$4 AND revision=$5
         RETURNING id,campaign_id,title,revision,state,created_at,updated_at,lifecycle_status`,
@@ -563,6 +647,11 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
       if (row.lifecycle_status !== 'active') { await client.query('ROLLBACK'); res.status(409).json({ error: row.lifecycle_status === 'paused' ? 'SEASON_PAUSED' : 'ARCHIVED_SEASON_READ_ONLY' }); return; }
       if (row.revision !== req.body.revision) { await client.query('ROLLBACK'); res.status(409).json({ error: 'REVISION_CONFLICT', revision: row.revision }); return; }
       const previous = row.state;
+      if (!learningStateSchema.safeParse(previous).success) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: 'ARCHIVE_REPAIR_REQUIRED' });
+        return;
+      }
       const task = previous.campaign.stages.flatMap(stage => stage.tasks).find(item => item.id === req.body.taskId);
       const progress = previous.progress[req.body.taskId];
       if (!task || !progress) { await client.query('ROLLBACK'); res.status(404).json({ error: 'TASK_NOT_FOUND' }); return; }
@@ -572,21 +661,30 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
       let verification: 'self' | 'ai' = 'self';
       if (req.body.verification === 'ai') {
         const hash = evidenceHash(taskEvidence(previous, task.id));
-        const checked = await client.query('SELECT 1 FROM task_evaluations WHERE owner_user_id=$1 AND season_id=$2 AND task_id=$3 AND evidence_sha256=$4 AND (evaluation->>\'passed\')::boolean=true AND (evaluation->>\'score\')::integer>=70', [ownerOf(req), row.id, task.id, hash]);
-        if (!checked.rowCount || progress.evaluationSource !== 'ai' || progress.evaluationEvidence !== taskEvidence(previous, task.id) || !progress.evaluation?.passed || progress.evaluation.score < 70) { await client.query('ROLLBACK'); res.status(422).json({ error: 'AI_EVALUATION_REQUIRED' }); return; }
+        const checked = await passedEvaluation(client, ownerOf(req), row.id, task.id, hash);
+        if (!checked || progress.evaluationSource !== 'ai' || progress.evaluationEvidence !== taskEvidence(previous, task.id) || !progress.evaluation?.passed || progress.evaluation.score < 70) { await client.query('ROLLBACK'); res.status(422).json({ error: 'AI_EVALUATION_REQUIRED' }); return; }
         if (progress.status === 'completed' && progress.verification === 'ai') { await client.query('ROLLBACK'); res.json({ season: publicSeason(row), alreadyCompleted: true, rewards: [] }); return; }
         verification = 'ai';
       } else if (!progress.selfChecked) { await client.query('ROLLBACK'); res.status(422).json({ error: 'SELF_CHECK_REQUIRED' }); return; }
       const canonical = structuredClone(previous);
       normalizeCampaignRewards(canonical.campaign);
       const completed = completeTask(canonical, task.id, verification);
+      if (!learningStateSchema.safeParse(completed).success) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: 'ARCHIVE_REPAIR_REQUIRED' });
+        return;
+      }
       const previousKeys = new Set((previous.rewardLedger ?? []).map(entry => entry.idempotencyKey));
       const additions = (completed.rewardLedger ?? []).filter(entry => !previousKeys.has(entry.idempotencyKey));
       for (const entry of additions) {
         const inserted = await client.query<{ id: string }>(`INSERT INTO reward_ledger (id,user_id,season_id,task_id,kind,idempotency_key,reward,economy_version)
           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (user_id,idempotency_key) DO NOTHING RETURNING id`,
         [randomUUID(), ownerOf(req), row.id, entry.taskId, entry.kind, entry.idempotencyKey, JSON.stringify(entry.reward), ECONOMY_VERSION]);
-        if (!inserted.rowCount) continue;
+        if (!inserted.rowCount) {
+          await client.query('ROLLBACK');
+          res.status(409).json({ error: 'ARCHIVE_REPAIR_REQUIRED' });
+          return;
+        }
         if (entry.reward.coins > 0) { const credited=await client.query(`INSERT INTO wallets (user_id,currency,balance) VALUES ($1,'learning-coin',$2)
           ON CONFLICT (user_id,currency) DO UPDATE SET balance=wallets.balance+EXCLUDED.balance WHERE wallets.balance <= 9007199254740991-EXCLUDED.balance RETURNING balance`, [ownerOf(req), entry.reward.coins]); if(!credited.rowCount)throw new Error('WALLET_LIMIT'); }
         for (const item of entry.reward.items) await client.query(`INSERT INTO inventory_items (user_id,item_id,definition,quantity)
@@ -601,8 +699,9 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
         const allGatesVerified = completed.campaign.stages.every(stage => (stage.gateTaskIds ?? []).length > 0 && (stage.gateTaskIds ?? []).every(id => completed.progress[id]?.status === 'completed' && completed.progress[id]?.verification === 'ai'));
         const finalProgress = completed.progress[rule.final_task_id];
         const finalEvidence = taskEvidence(completed, rule.final_task_id);
-        const finalEvaluation = finalEvidence.length >= 20 ? await client.query('SELECT 1 FROM task_evaluations WHERE owner_user_id=$1 AND season_id=$2 AND task_id=$3 AND evidence_sha256=$4 AND (evaluation->>\'passed\')::boolean=true AND (evaluation->>\'score\')::integer>=70', [ownerOf(req), row.id, rule.final_task_id, evidenceHash(finalEvidence)]) : { rowCount: 0 };
-        if (allGatesVerified && finalProgress?.status === 'completed' && finalProgress.verification === 'ai' && finalEvaluation.rowCount) {
+        const finalEvaluation = finalEvidence.length >= 20 &&
+          await passedEvaluation(client, ownerOf(req), row.id, rule.final_task_id, evidenceHash(finalEvidence));
+        if (allGatesVerified && finalProgress?.status === 'completed' && finalProgress.verification === 'ai' && finalEvaluation) {
           // Lock the account before checking the target-level claim so parallel seasons cannot both award the same design.
           await client.query('SELECT id FROM users WHERE id=$1 FOR UPDATE', [ownerOf(req)]);
           const existingClaim = await client.query('SELECT id FROM season_collectible_claims WHERE owner_user_id=$1 AND reward_key=$2', [ownerOf(req), rule.reward_key]);
@@ -628,25 +727,127 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
     } catch (error) { await client.query('ROLLBACK').catch(() => undefined); next(error); }
     finally { client.release(); }
   });
-  app.post('/api/seasons/:id/reviews/settle', async (req,res,next) => {
-    const {taskId,rating,answer,hintUsed,revision}=req.body??{};
-    if(!idPattern.test(req.params.id)||typeof taskId!=='string'||!Number.isInteger(rating)||rating<1||rating>4||typeof answer!=='string'||answer.trim().length<8||answer.length>10000||typeof hintUsed!=='boolean'||!Number.isInteger(revision)||revision<1){res.status(400).json({error:'INVALID_REVIEW'});return;}
-    const client=await pool.connect();
-    try{
-      await client.query('BEGIN');const found=await client.query<Row>('SELECT id,campaign_id,title,revision,state,created_at,updated_at,lifecycle_status FROM seasons WHERE id=$1 AND owner_user_id=$2 FOR UPDATE',[req.params.id,ownerOf(req)]);const row=found.rows[0];
-      if(!row){await client.query('ROLLBACK');res.status(404).json({error:'NOT_FOUND'});return;}if(row.revision!==revision){await client.query('ROLLBACK');res.status(409).json({error:'REVISION_CONFLICT',revision:row.revision});return;}
-      if(row.lifecycle_status!=='active'){await client.query('ROLLBACK');res.status(409).json({error:row.lifecycle_status==='paused'?'SEASON_PAUSED':'ARCHIVED_SEASON_READ_ONLY'});return;}
-      const card=row.state.reviews.find(item=>item.taskId===taskId);if(!card||row.state.progress[taskId]?.status!=='completed'||Date.parse(card.dueAt)>Date.now()){await client.query('ROLLBACK');res.status(409).json({error:'REVIEW_NOT_DUE'});return;}
-      const key=`review:${row.campaign_id}:${taskId}:${card.history.length+1}`;const coins=rating>=3&&answer.trim().length>=30&&!hintUsed?EFFECTIVE_REVIEW_COINS:0;const reward={xp:0,coins,items:[]};
-      const next=rateReview(row.state,taskId,rating,new Date(),{answer:answer.trim(),hintUsed});
-      if(coins){const inserted=await client.query(`INSERT INTO reward_ledger(id,user_id,season_id,task_id,kind,idempotency_key,reward,economy_version) VALUES($1,$2,$3,$4,'review',$5,$6,$7) ON CONFLICT(user_id,idempotency_key) DO NOTHING RETURNING id`,[randomUUID(),ownerOf(req),row.id,taskId,key,JSON.stringify(reward),ECONOMY_VERSION]);if(inserted.rowCount){const credited=await client.query(`INSERT INTO wallets(user_id,currency,balance) VALUES($1,'learning-coin',$2) ON CONFLICT(user_id,currency) DO UPDATE SET balance=wallets.balance+EXCLUDED.balance WHERE wallets.balance <= 9007199254740991-EXCLUDED.balance RETURNING balance`,[ownerOf(req),coins]);if(!credited.rowCount)throw new Error('WALLET_LIMIT');}next.rewardLedger=[...(next.rewardLedger??[]),{id:`review-${key}`,campaignId:row.campaign_id,taskId,at:new Date().toISOString(),reward,kind:'review',idempotencyKey:key}];}
-      const updated=await client.query<Row>('UPDATE seasons SET state=$1,revision=revision+1,updated_at=now() WHERE id=$2 AND owner_user_id=$3 AND revision=$4 RETURNING id,campaign_id,title,revision,state,created_at,updated_at',[JSON.stringify(next),row.id,ownerOf(req),revision]);if(!updated.rows[0]){await client.query('ROLLBACK');res.status(409).json({error:'REVISION_CONFLICT'});return;}await client.query('COMMIT');res.json({season:publicSeason(updated.rows[0]),reward:{...reward,idempotencyKey:key},effective:coins>0});
-    }catch(error){await client.query('ROLLBACK').catch(()=>undefined);next(error);}finally{client.release();}
+
+  app.get('/api/seasons/:id/reviews/receipts/:operationId', async (req, res, next) => {
+    const { id, operationId } = req.params;
+    const owner = ownerOf(req);
+    if (!owner || !idPattern.test(id) || !idPattern.test(operationId)) {
+      res.status(400).json({ error: 'INVALID_REQUEST' });
+      return;
+    }
+    try {
+      const result = await pool.query(
+        `SELECT operation_id,task_id,review_number,accepted_revision,due_at,credited_coins
+         FROM review_receipts WHERE user_id=$1 AND season_id=$2 AND operation_id=$3`, [owner, id, operationId]);
+      const row = result.rows[0];
+      if (!row) { res.status(404).json({ error: 'NOT_FOUND' }); return; }
+      res.set('Cache-Control', 'no-store');
+      res.json({ receipt: { operationId: row.operation_id, taskId: row.task_id, reviewNumber: row.review_number,
+        acceptedRevision: row.accepted_revision, dueAt: row.due_at, creditedCoins: Number(row.credited_coins) } });
+    } catch (error) { next(error); }
+  });
+
+  app.post('/api/seasons/:id/reviews/settle', async (req, res, next) => {
+    const { taskId, rating, answer, hintUsed, revision, operationId, expectedDueAt, expectedHistoryCount } = req.body ?? {};
+    const owner = ownerOf(req);
+    const legacy = operationId === undefined && expectedDueAt === undefined && expectedHistoryCount === undefined;
+    if (!owner || !idPattern.test(req.params.id) || typeof taskId !== 'string' || !Number.isInteger(rating) ||
+        rating < 1 || rating > 4 || typeof answer !== 'string' || answer.trim().length < 8 || answer.length > 10000 ||
+        typeof hintUsed !== 'boolean' || !Number.isInteger(revision) || revision < 1 ||
+        (!legacy && (typeof operationId !== 'string' || !idPattern.test(operationId) ||
+          typeof expectedDueAt !== 'string' || !Number.isFinite(Date.parse(expectedDueAt)) ||
+          !Number.isSafeInteger(expectedHistoryCount) || expectedHistoryCount < 0))) {
+      res.status(400).json({ error: 'INVALID_REVIEW' });
+      return;
+    }
+
+    // Older clients retain revision-based concurrency. New clients can replay a lost response.
+    const operation = operationId ?? randomUUID();
+    const hash = createHash('sha256').update(JSON.stringify([
+      req.params.id, taskId, rating, answer.trim(), hintUsed, expectedDueAt, expectedHistoryCount,
+    ])).digest('hex');
+    const client = await pool.connect();
+    const reject = async (status: number, error: string, currentRevision?: number) => {
+      await client.query('ROLLBACK');
+      res.status(status).json({ error, revision: currentRevision });
+    };
+    try {
+      await client.query('BEGIN');
+      const found = await client.query<Row>(`SELECT id,campaign_id,title,revision,state,created_at,updated_at,lifecycle_status
+        FROM seasons WHERE id=$1 AND owner_user_id=$2 FOR UPDATE`, [req.params.id, owner]);
+      const row = found.rows[0];
+      if (!row) return await reject(404, 'NOT_FOUND');
+      const existing = await client.query<{ request_hash: string; credited_coins: string; reward_entry_id: string | null;
+        accepted_revision: number; review_number: number; due_at: Date }>(
+        `SELECT request_hash,credited_coins,reward_entry_id,accepted_revision,review_number,due_at
+         FROM review_receipts WHERE user_id=$1 AND operation_id=$2`, [owner, operation]);
+      const receipt = existing.rows[0];
+      if (receipt) {
+        if (receipt.request_hash !== hash) return await reject(409, 'OPERATION_MISMATCH');
+        await client.query('COMMIT');
+        const coins = Number(receipt.credited_coins);
+        res.json({ season: publicSeason(row), operationId: operation, replayed: true,
+          acceptedRevision: receipt.accepted_revision, reviewNumber: receipt.review_number, dueAt: receipt.due_at,
+          reward: { xp: 0, coins, items: [], idempotencyKey: receipt.reward_entry_id ? `review-key-${receipt.reward_entry_id}` : undefined },
+          effective: coins > 0 });
+        return;
+      }
+      if (row.revision !== revision) return await reject(409, 'REVISION_CONFLICT', row.revision);
+      if (row.lifecycle_status !== 'active') return await reject(409, row.lifecycle_status === 'paused' ? 'SEASON_PAUSED' : 'ARCHIVED_SEASON_READ_ONLY');
+      if (!learningStateSchema.safeParse(row.state).success) return await reject(409, 'ARCHIVE_REPAIR_REQUIRED');
+      const card = row.state.reviews.find(item => item.taskId === taskId);
+      const now = new Date();
+      if (!card || row.state.progress[taskId]?.status !== 'completed' || Date.parse(card.dueAt) > now.getTime())
+        return await reject(409, 'REVIEW_NOT_DUE');
+      if (!legacy && (card.dueAt !== expectedDueAt || card.history.length !== expectedHistoryCount))
+        return await reject(409, 'REVIEW_CHANGED');
+
+      const number = card.history.length + 1;
+      const coins = reviewRewardCoins(rating, answer, hintUsed);
+      const reward = { xp: 0, coins, items: [] };
+      const state = rateReview(row.state, taskId, rating, now, { answer: answer.trim(), hintUsed });
+      const rewardId = coins ? randomUUID() : null;
+      const idempotencyKey = rewardId ? `review-key-${rewardId}` : undefined;
+      if (rewardId && idempotencyKey) {
+        // Keep the existing DB business key, but project schema-safe IDs into exports.
+        const key = `review:${row.campaign_id}:${taskId}:${number}`;
+        const inserted = await client.query(`INSERT INTO reward_ledger
+          (id,user_id,season_id,task_id,kind,idempotency_key,reward,economy_version)
+          VALUES($1,$2,$3,$4,'review',$5,$6,$7) ON CONFLICT(user_id,idempotency_key) DO NOTHING RETURNING id`,
+          [rewardId, owner, row.id, taskId, key, JSON.stringify(reward), ECONOMY_VERSION]);
+        if (!inserted.rowCount) return await reject(409, 'ARCHIVE_REPAIR_REQUIRED');
+        state.rewardLedger = [...(state.rewardLedger ?? []), { id: `review-${rewardId}`,
+          campaignId: row.campaign_id, taskId, at: now.toISOString(), reward, kind: 'review', idempotencyKey }];
+        state.wallet = { currency: 'learning-coin', balance: state.rewardLedger.reduce((sum, entry) => sum + entry.reward.coins, 0) };
+        const credited = await client.query(`INSERT INTO wallets(user_id,currency,balance) VALUES($1,'learning-coin',$2)
+          ON CONFLICT(user_id,currency) DO UPDATE SET balance=wallets.balance+EXCLUDED.balance
+          WHERE wallets.balance <= 9007199254740991-EXCLUDED.balance RETURNING balance`, [owner, coins]);
+        if (!credited.rowCount) return await reject(409, 'WALLET_LIMIT');
+      }
+      if (!learningStateSchema.safeParse(state).success) return await reject(409, 'ARCHIVE_REPAIR_REQUIRED');
+      const updated = await client.query<Row>(`UPDATE seasons SET state=$1,revision=revision+1,updated_at=now()
+        WHERE id=$2 AND owner_user_id=$3 AND revision=$4 RETURNING id,campaign_id,title,revision,state,created_at,updated_at,lifecycle_status`,
+        [JSON.stringify(state), row.id, owner, revision]);
+      const saved = updated.rows[0];
+      if (!saved) return await reject(409, 'REVISION_CONFLICT');
+      const dueAt = state.reviews.find(item => item.taskId === taskId)!.dueAt;
+      const written = await client.query(`INSERT INTO review_receipts
+        (user_id,operation_id,season_id,task_id,review_number,request_hash,confirmed_at,due_at,credited_coins,reward_entry_id,accepted_revision)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING RETURNING operation_id`,
+        [owner, operation, row.id, taskId, number, hash, now.toISOString(), dueAt, coins, rewardId, saved.revision]);
+      if (!written.rowCount) return await reject(409, 'REVIEW_CHANGED');
+      await client.query('COMMIT');
+      res.json({ season: publicSeason(saved), operationId: operation, replayed: false, acceptedRevision: saved.revision,
+        reviewNumber: number, dueAt, reward: { ...reward, idempotencyKey }, effective: coins > 0 });
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      next(error);
+    } finally { client.release(); }
   });
 }
 
-export async function persistEvaluation(pool: Pool, userId: string, seasonId: string, taskId: string, evidence: string, evaluation: Evaluation): Promise<number> {
-  const verifiedEvaluation = evaluationSchema.parse(evaluation);
+export async function persistEvaluation(pool: Pool, userId: string, seasonId: string, taskId: string, evidence: string, evaluation: Evaluation, expectedRevision?: number): Promise<number> {
+  const verifiedEvaluation = newEvaluationSchema.parse(evaluation);
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -656,6 +857,10 @@ export async function persistEvaluation(pool: Pool, userId: string, seasonId: st
     if (row.lifecycle_status !== 'active') throw new Error(row.lifecycle_status === 'paused' ? 'SEASON_PAUSED' : 'ARCHIVED_SEASON_READ_ONLY');
     const taskExists = row.state.campaign.stages.some(stage => stage.tasks.some(task => task.id === taskId));
     if (!taskExists || taskEvidence(row.state, taskId) !== evidence) throw new Error('EVIDENCE_STALE');
+    const progress = row.state.progress[taskId];
+    if (progress.status === 'completed' && progress.verification === 'ai') throw new Error('TASK_COMPLETED');
+    if (expectedRevision !== undefined && expectedRevision !== row.revision) throw new Error('REVISION_CONFLICT');
+    if (!learningStateSchema.safeParse(row.state).success) throw new Error('ARCHIVE_REPAIR_REQUIRED');
     const hash = evidenceHash(evidence);
     await client.query(`INSERT INTO task_evaluations (id,owner_user_id,season_id,task_id,evidence_sha256,evaluation)
       VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (owner_user_id,season_id,task_id,evidence_sha256)
@@ -663,6 +868,7 @@ export async function persistEvaluation(pool: Pool, userId: string, seasonId: st
     const state = structuredClone(row.state);
     const old = state.progress[taskId];
     state.progress[taskId] = { ...old, evaluation: verifiedEvaluation, evaluationSource: 'ai', evaluationEvidence: evidence };
+    if (!learningStateSchema.safeParse(state).success) throw new Error('ARCHIVE_REPAIR_REQUIRED');
     const updated = await client.query('UPDATE seasons SET state=$1,revision=revision+1,updated_at=now() WHERE id=$2 AND owner_user_id=$3 AND revision=$4 RETURNING revision', [JSON.stringify(state), seasonId, userId, row.revision]);
     if (!updated.rows[0]) throw new Error('REVISION_CONFLICT');
     await client.query('COMMIT');

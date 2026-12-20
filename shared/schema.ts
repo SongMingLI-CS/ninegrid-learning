@@ -168,6 +168,10 @@ export const evaluationSchema = z.object({
   gaps: z.array(text(2000)).max(30), nextStep: text(4000),
 });
 
+// Existing exports may contain fractional scores. Enforce the provider contract only on new results.
+export const newEvaluationSchema = evaluationSchema.extend({ score: z.number().int().min(0).max(100) })
+  .refine(value => value.passed === (value.score >= 70), '通过标记必须与评分一致');
+
 const progressSchema = z.object({
   completedObjectives: z.array(idSchema).max(20).refine(unique, '已完成目标不能重复'),
   evidence: z.string().max(100000), status: z.enum(['idle', 'active', 'completed']),

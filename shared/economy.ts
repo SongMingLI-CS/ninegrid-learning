@@ -13,6 +13,12 @@ export const BRANCH_CHAIN_COMPLETION_COINS = 0;
 export const STAGE_COMPLETION_COINS = 200_000;
 export const VERIFIED_SEASON_COMPLETION_COINS = 1_000_000;
 export const EFFECTIVE_REVIEW_COINS = 60_000;
+
+// Use the same rule to issue and check a receipt. The caller validates the review fields.
+export function reviewRewardCoins(rating: number, answer: string, hintUsed: boolean): number {
+  return rating >= 3 && answer.trim().length >= 30 && !hintUsed ? EFFECTIVE_REVIEW_COINS : 0;
+}
+
 export const RARITY_DISPLAY_VALUE_RANGES: Record<CollectionRarity, readonly [number, number]> = {
   'small-purple': [20_000, 80_000], 'small-gold': [100_000, 300_000], 'large-gold': [400_000, 900_000],
   'small-red': [600_000, 1_000_000], 'large-red': [1_000_000, 2_000_000],

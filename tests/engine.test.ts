@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Campaign, Evaluation, LearningState, LessonContent, Task } from '../shared/types';
-import { campaignSchema, evaluationSchema, goalInputSchema, learningStateSchema, taskSchema } from '../shared/schema';
-import { activateTask, buildDailySchedule, cacheLesson, completeTask, createProgressForCampaign, getStats, getTasks, isTaskUnlocked, markSelfChecked, rateReview, recordAttempt, recordGridOutcome, setEvaluation, setEvidence, setSupplementalEvidence, switchCampaign, updateObjective } from '../src/lib/engine';
-import { createInitialState, exportState, importState, loadState, loadStateSafely, saveState, saveStateSafely, setStorageScope } from '../src/lib/storage';
+import { campaignSchema, evaluationSchema, newEvaluationSchema, goalInputSchema, learningStateSchema, taskSchema } from '../shared/schema';
+import { activateTask, buildDailySchedule, cacheLesson, completeTask, createProgressForCampaign, getStats, getTasks, isTaskUnlocked, markSelfChecked, orderedReviews, rateReview, recordAttempt, recordGridOutcome, setEvaluation, setEvidence, setSupplementalEvidence, switchCampaign, updateObjective } from '../src/lib/engine';
+import { createInitialState, exportState, importState, rawGuestBackup, loadState, loadStateSafely, saveState, saveStateSafely, setStorageScope } from '../src/lib/storage';
 import { DEMO_CAMPAIGN } from '../src/lib/demo';
 import { NUMPY_DEMO_CAMPAIGN } from '../src/lib/numpyDemo';
 
@@ -29,6 +29,14 @@ function done(state: LearningState, id: string) { return completeTask(ready(stat
 afterEach(() => { vi.unstubAllGlobals(); setStorageScope(); });
 
 describe('progression and verification', () => {
+  it('allows a self-check after feedback without a dangling AI source', () => {
+    const graded = setEvaluation(ready(fresh(), 'a'), 'a', { ...PASS, passed: false, score: 65 });
+    const checked = markSelfChecked(graded, 'a');
+    expect(checked.progress.a.evaluationSource).toBeUndefined();
+    expect(checked.progress.a.evaluationEvidence).toBeUndefined();
+    expect(learningStateSchema.safeParse(checked).success).toBe(true);
+  });
+
   it('requires every earlier stage and explicit prerequisites before unlocking', () => {
     let state = fresh();
     expect(getTasks(state.campaign).map(t => t.id)).toEqual(['a', 'b', 'c']);
@@ -233,6 +241,16 @@ describe('demo and browser storage', () => {
     setStorageScope('user-111');
     expect(loadState().campaign.title).toBe('Learner One');
   });
+  it('can export the unchanged guest record without exposing it in account mode', () => {
+    const raw = '{ unfinished';
+    const getItem = vi.fn((key: string) => key === 'ninegrid.learning.v1' ? raw : null);
+    vi.stubGlobal('window', { localStorage: { getItem } });
+    expect(loadStateSafely().warning).toBeTruthy();
+    expect(rawGuestBackup()).toBe(raw);
+    setStorageScope('account-1');
+    expect(() => rawGuestBackup()).toThrow();
+    expect(getItem).toHaveBeenCalledTimes(2);
+  });
   it('starts all twelve demo missions fresh and gives each a useful official reference', () => {
     const state = createInitialState();
     expect(campaignSchema.safeParse(DEMO_CAMPAIGN).success).toBe(true);
@@ -390,6 +408,23 @@ describe('course branches, schedules, rewards, and multiple campaigns', () => {
     expect(repeat.rewardLedger).toEqual(state.rewardLedger);
     expect(repeat.wallet).toEqual(state.wallet);
   });
+  it('breaks equal due times by task id without mutating stored review order', () => {
+    const card = done(fresh(), 'a').reviews[0];
+    const tied = [{ ...card, taskId: 'b' }, card];
+    expect(orderedReviews(tied).map(item => item.taskId)).toEqual(['a', 'b']);
+    expect(tied.map(item => item.taskId)).toEqual(['b', 'a']);
+  });
+
+  it('cuts off today at the next local midnight, including daylight-saving boundaries', () => {
+    const state = done(fresh(), 'a');
+    const last = new Date(2026, 2, 8, 23, 59, 59, 999);
+    for (const [instant, expected] of [[last, true], [new Date(2026, 2, 9, 0, 0), false]] as const) {
+      const cards = [{ ...state.reviews[0], dueAt: instant.toISOString() }];
+      const plan = buildDailySchedule(state.campaign, state.progress, cards, '2026-03-08');
+      expect(plan.items.some(item => item.kind === 'review')).toBe(expected);
+    }
+  });
+
   it('keeps review answers and hint use as review evidence', () => {
     const state = done(fresh(), 'a');
     const reviewed = rateReview(state, 'a', 2, NOW, { answer: 'ndarray shape describes dimensions', hintUsed: true });
@@ -445,5 +480,42 @@ describe('course branches, schedules, rewards, and multiple campaigns', () => {
   it('returns save failures as a result the UI can surface', () => {
     vi.stubGlobal('window', { get localStorage() { throw new Error('blocked'); } });
     expect(saveStateSafely(fresh()).ok).toBe(false);
+  });
+});
+
+describe('AI result and promotion contracts', () => {
+  it('checks new integer results against the threshold but can load historical fractions', () => {
+    for (const [score, passed, valid] of [[69, false, true], [70, true, true], [70.5, true, false],
+      [69, true, false], [70, false, false]] as const) {
+      expect(newEvaluationSchema.safeParse({ ...PASS, score, passed }).success).toBe(valid);
+    }
+    expect(evaluationSchema.safeParse({ ...PASS, score: 70.5 }).success).toBe(true);
+  });
+
+  it('awards the same task, chain and stage items for direct and upgraded verification, including identical items', () => {
+    const campaign = structuredClone(NUMPY_DEMO_CAMPAIGN);
+    const stage = campaign.stages[0];
+    const chain = stage.chains!.find(item => item.track === 'main')!;
+    const ids = chain.taskIds;
+    const last = ids.at(-1)!;
+    const item = { itemId: 'badge', name: '徽章', description: '测试奖励', rarity: 'rare' as const, icon: '✦', quantity: 1 };
+    const reward = { xp: 20, coins: 0, items: [item] };
+    stage.tasks.find(task => task.id === last)!.reward = structuredClone(reward);
+    chain.completionReward = structuredClone(reward);
+    stage.reward = { ...reward, items: [{ ...item, itemId: 'stage-medal' }] };
+    let state: LearningState = { ...createInitialState(), campaign, progress: createProgressForCampaign(campaign) };
+    for (const id of ids.slice(0, -1)) state = completeTask(setEvaluation(setEvidence(state, id, EVIDENCE), id, PASS), id, 'ai', NOW);
+    state = setEvidence(state, last, EVIDENCE);
+    const direct = completeTask(setEvaluation(state, last, PASS), last, 'ai', NOW);
+    const self = completeTask(markSelfChecked(state, last), last, 'self', NOW);
+    const upgraded = completeTask(setEvaluation(self, last, PASS), last, 'ai', NOW);
+    expect(direct.inventory!.badge.quantity).toBe(2);
+    expect(upgraded.inventory!.badge.quantity).toBe(2);
+    expect(upgraded.inventory!['stage-medal'].quantity).toBe(1);
+    expect(upgraded.wallet).toEqual(direct.wallet);
+    expect(upgraded.rewardLedger!.filter(entry => entry.kind === 'verification')).toHaveLength(3);
+    const restored = importState(exportState(upgraded));
+    expect(restored.rewardLedger).toEqual(upgraded.rewardLedger);
+    expect(completeTask(restored, last, 'ai', NOW)).toBe(restored);
   });
 });

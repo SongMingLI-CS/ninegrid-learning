@@ -13,6 +13,8 @@ import request from 'supertest';
 import sharp from 'sharp';
 import { createApp } from '../server/app';
 import { runMigrations } from '../server/db';
+import { verifyCompetingReviews, verifyReviewReceipts } from './verify-review-receipts';
+import { learningStateSchema } from '../shared/schema';
 import { evidenceHash, persistEvaluation, taskEvidence } from '../server/archive';
 import { NUMPY_DEMO_CAMPAIGN } from '../src/lib/numpyDemo';
 import { createProgressForCampaign } from '../src/lib/engine';
@@ -126,7 +128,12 @@ try {
   assert.equal(Number((await legacyPool.query("SELECT count(*) FROM inventory_acquisitions WHERE user_id=$1 AND source_type='migration'",[legacyOwner])).rows[0].count),2);
   assert.deepEqual((await legacyPool.query('SELECT currency_ratio,old_balance,new_balance,safe_entitlements FROM economy_migrations WHERE user_id=$1',[legacyOwner])).rows[0],{currency_ratio:String(LEGACY_CURRENCY_CONVERSION),old_balance:'13',new_balance:String(13*LEGACY_CURRENCY_CONVERSION),safe_entitlements:{'small-safe':2,'large-safe':1,safeConversionRatio:'1:1'}});
   await legacyPool.end(); results.push('isolated PostgreSQL v1→v2 migration scales wallet 10,000:1 once, converts safe entitlements 1:1, preserves collections, and records an audit row');
-  pool = observePool(new Pool({ connectionString: url('ninegrid_test'), max: 6 })); await runMigrations(pool); await runMigrations(pool);
+  pool = observePool(new Pool({ connectionString: url('ninegrid_test'), max: 6 }));
+  await Promise.all(Array.from({ length: 4 }, () => runMigrations(pool)));
+  await runMigrations(pool);
+  const applied = await pool.query('SELECT name FROM schema_migrations ORDER BY name');
+  assert.deepEqual(applied.rows.map(row => row.name), migrationFiles);
+  results.push('four concurrent migration runners booted a fresh database, one ledger row per migration');
   results.push('real PostgreSQL migrations applied and repeatable');
   process.env.UPLOAD_DIR = join(root, 'uploads');
   // Keep API traffic on its own pool so direct assertion queries cannot close
@@ -211,8 +218,17 @@ try {
     const now = new Date().toISOString();
     for (const task of state.campaign.stages.flatMap(stage => stage.tasks)) {
       const taskEvidenceText = task.id === finalTaskId ? evidence : `I completed and checked the prerequisite result for ${task.title}.`;
-      state.progress[task.id] = { completedObjectives: task.objectives.map(objective => objective.id), evidence: taskEvidenceText, status: 'completed', verification: task.id === finalTaskId ? 'self' : 'ai', selfChecked: true, completedAt: now };
+      state.progress[task.id] = {
+        completedObjectives: task.objectives.map(objective => objective.id), evidence: taskEvidenceText,
+        status: 'completed', verification: task.id === finalTaskId ? 'self' : 'ai', selfChecked: true, completedAt: now,
+        ...(task.id === finalTaskId ? {} : {
+          evaluation: { passed: true, score: 92, feedback: 'Prerequisite fixture verified.', gaps: [], nextStep: 'Continue.' },
+          evaluationSource: 'ai' as const, evaluationEvidence: taskEvidenceText,
+        }),
+      };
+      state.reviews.push({ taskId: task.id, dueAt: now, interval: 1, ease: 2.5, repetitions: 0, history: [] });
     }
+    learningStateSchema.parse(state);
     await pool.query('UPDATE seasons SET state=$1 WHERE id=$2 AND owner_user_id=$3', [JSON.stringify(state), season.id, userA.id]);
     const evaluationPool = observePool(new Pool({ connectionString: url('ninegrid_test'), max: 1 }));
     try { await persistEvaluation(evaluationPool, userA.id, season.id, finalTaskId, evidence, { passed: true, score: 94, feedback: 'Server-bound integration evaluation for the saved final artifact.', gaps: [], nextStep: 'Review the saved project.' }); }
@@ -323,6 +339,17 @@ try {
   await anotherBrowser.post('/api/auth/login').set('x-csrf-token', browserCsrf).send({ email: 'integration-a@example.com', password: 'independent-test-passphrase-2026' }).expect(200);
   assert.equal((await anotherBrowser.get(`/api/seasons/${season.id}`).expect(200)).body.season.state.progress[taskId].verification, 'ai');
   results.push('independent cookie session restores same account archive');
+  await verifyReviewReceipts(pool, userA.id, season.id, taskId, async (method, url, body) => {
+    if (method === 'GET') return anotherBrowser.get(url);
+    if (method === 'OTHER') return b.get(url);
+    return a[method === 'POST' ? 'post' : 'put'](url).set('x-csrf-token', await csrf(a)).send(body);
+  });
+  results.push('twelve native review cases across rating, length and hint use preserve answers and wallet deltas across replay, stale PUT and a second session');
+  const sessions = [a, anotherBrowser];
+  const tokens = await Promise.all(sessions.map(csrf));
+  await verifyCompetingReviews(pool, userA.id, season.id, taskId, async (i, body) =>
+    sessions[i].post(`/api/seasons/${season.id}/reviews/settle`).set('x-csrf-token', tokens[i]).send(body));
+  results.push('competing sessions produce one accepted answer, receipt and credit for the same review round');
   const png = await sharp({ create: { width: 40, height: 20, channels: 3, background: '#369' } }).png().toBuffer();
   const attachment = (await a.post(`/api/seasons/${season.id}/tasks/${taskId}/attachments`).set('x-csrf-token', await csrf(a)).attach('image', png, 'sample.png').expect(201)).body.attachment;
   await b.get(`/api/attachments/${attachment.id}`).expect(404); await b.delete(`/api/attachments/${attachment.id}`).set('x-csrf-token', await csrf(b)).expect(404);
@@ -332,7 +359,7 @@ try {
   const imported = await a.post('/api/legacy-import').set('x-csrf-token', await csrf(a)).send({ archives: [legacy] }).expect(201);
   const repeated = await a.post('/api/legacy-import').set('x-csrf-token', await csrf(a)).send({ archives: [legacy] }).expect(200); assert.equal(repeated.body.duplicate, true);
   assert.deepEqual(repeated.body.seasonIds, imported.body.seasonIds); results.push('legacy import repeat is idempotent');
-  const counts = async (p: Pool) => (await p.query('SELECT (SELECT count(*) FROM users) AS users,(SELECT count(*) FROM seasons) AS seasons,(SELECT count(*) FROM reward_ledger) AS rewards,(SELECT count(*) FROM attachments) AS attachments')).rows[0];
+  const counts = async (p: Pool) => (await p.query('SELECT (SELECT count(*) FROM users) AS users,(SELECT count(*) FROM seasons) AS seasons,(SELECT count(*) FROM reward_ledger) AS rewards,(SELECT count(*) FROM review_receipts) AS receipts,(SELECT count(*) FROM attachments) AS attachments')).rows[0];
   const before = await counts(pool);
   await new Promise<void>(done => testServer!.close(() => done())); testServer = undefined;
   await appPool.end();

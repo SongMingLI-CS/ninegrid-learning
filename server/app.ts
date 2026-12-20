@@ -10,7 +10,7 @@ import type { Campaign, DailySchedule, Evaluation, GoalInput, LearningState, Les
 import { curriculumOutlineSchema, planCurriculumBudget, validateCurriculumOutline } from '../shared/curriculum';
 import {
   campaignSchema,
-  evaluationSchema,
+  newEvaluationSchema,
   goalInputSchema,
   taskSchema,
 } from '../shared/schema';
@@ -769,8 +769,8 @@ export function createApp(options: Options = {}) {
       if(refunded)res.status(technicalFailure.status??502).json({error:'技术服务暂不可用，入场费已自动退回。',code:'CHALLENGE_TECHNICAL_REFUND',providerCode:technicalFailure.code??'PROVIDER_UNAVAILABLE'});else res.status(409).json({error:'CHALLENGE_ALREADY_SETTLED'});
       return;
     }
-    const checked=evaluationSchema.safeParse(output);
-    if (!checked.success || checked.data.passed !== (checked.data.score >= 70)) {
+    const checked=newEvaluationSchema.safeParse(output);
+    if (!checked.success) {
       const refund = await pool.connect(); try { await refund.query('BEGIN'); const row=await refund.query('SELECT status,entry_fee FROM challenge_runs WHERE id=$1 AND user_id=$2 FOR UPDATE',[submission.id,userId]); if(row.rows[0]?.status==='evaluating'){ await refund.query("UPDATE wallets SET balance=balance+$1 WHERE user_id=$2 AND currency='learning-coin'",[row.rows[0].entry_fee,userId]); await refund.query("UPDATE challenge_runs SET status='technical_refund',refund_operation_id=COALESCE(refund_operation_id,gen_random_uuid()),settled_at=now() WHERE id=$1",[submission.id]); } await refund.query('COMMIT'); } catch (refundError) { console.error('challenge schema refund transaction failed',refundError); await refund.query('ROLLBACK').catch(()=>undefined); } finally { refund.release(); }
       sendError(res,502,'CHALLENGE_EVALUATION_INVALID'); return;
     }
@@ -806,12 +806,17 @@ export function createApp(options: Options = {}) {
       return;
     }
     let task: Task;
+    let evaluationRevision: number | undefined;
     if (options.auth) {
-      const owned = await options.auth.pool.query<{ state: LearningState; lifecycle_status:string }>('SELECT state,lifecycle_status FROM seasons WHERE id=$1 AND owner_user_id=$2', [body.seasonId, req.session.userId]);
+      const owned = await options.auth.pool.query<{ state: LearningState; lifecycle_status:string; revision: number }>('SELECT state,lifecycle_status,revision FROM seasons WHERE id=$1 AND owner_user_id=$2', [body.seasonId, req.session.userId]);
       const season = owned.rows[0]?.state;
       task = season?.campaign.stages.flatMap(stage => stage.tasks).find(item => item.id === body.taskId)!;
       if (!season || !task) { res.status(404).json({ error: 'TASK_NOT_FOUND' }); return; }
       if(owned.rows[0].lifecycle_status!=='active'){res.status(409).json({error:owned.rows[0].lifecycle_status==='paused'?'SEASON_PAUSED':'ARCHIVED_SEASON_READ_ONLY'});return;}
+      evaluationRevision = owned.rows[0].revision;
+      if (season.progress[task.id]?.verification === 'ai' && season.progress[task.id].status === 'completed') {
+        res.status(409).json({ error: 'TASK_COMPLETED' }); return;
+      }
       if (taskEvidence(season, task.id) !== body.evidence) { res.status(409).json({ error: 'EVIDENCE_NOT_SYNCED' }); return; }
     } else task = parsedTask.data as Task;
     const evidence = body.evidence;
@@ -819,19 +824,19 @@ export function createApp(options: Options = {}) {
       'You are a rigorous learning assessor. Return one JSON Evaluation object with passed:boolean, score:integer 0..100, feedback:string, gaps:string[], nextStep:string. Judge only the evidence against every objective and acceptance criteria. A pass requires concrete, relevant evidence and score >=70. Do not pass vague claims, copied claims without demonstrated understanding, or empty accomplishments. Score honestly. Output JSON only.',
       { task, evidence, verificationSource: 'ai' });
     if (output === undefined) return;
-    const validated = evaluationSchema.safeParse(output);
-    if (!validated.success || validated.data.passed !== (validated.data.score >= 70)) {
+    const validated = newEvaluationSchema.safeParse(output);
+    if (!validated.success) {
       sendError(res, 502, 'INVALID_AI_OUTPUT');
       return;
     }
     const evaluation: Evaluation = validated.data;
     let revision: number | undefined;
     if (options.auth) {
-      try { revision = await persistEvaluation(options.auth.pool, req.session.userId!, body.seasonId as string, body.taskId as string, body.evidence, evaluation); }
+      try { revision = await persistEvaluation(options.auth.pool, req.session.userId!, body.seasonId as string, body.taskId as string, body.evidence, evaluation, evaluationRevision); }
       catch (error) {
         const code = error instanceof Error ? error.message : '';
-        if (code === 'SEASON_NOT_FOUND' || code === 'TASK_COMPLETED') { res.status(404).json({ error: 'TASK_NOT_FOUND' }); return; }
-        if (['EVIDENCE_STALE','REVISION_CONFLICT','SEASON_PAUSED','ARCHIVED_SEASON_READ_ONLY'].includes(code)) { res.status(409).json({ error: code }); return; }
+        if (code === 'SEASON_NOT_FOUND') { res.status(404).json({ error: 'TASK_NOT_FOUND' }); return; }
+        if (['EVIDENCE_STALE','REVISION_CONFLICT','SEASON_PAUSED','ARCHIVED_SEASON_READ_ONLY','TASK_COMPLETED','ARCHIVE_REPAIR_REQUIRED'].includes(code)) { res.status(409).json({ error: code }); return; }
         throw error;
       }
     }
