@@ -7,7 +7,7 @@ export function TodaySchedule({ readOnly = false, schedule, tasks, progress, rev
   onAdjust: (adjustment: 'half'|'more'|'skip-known'|'too-hard') => void; onVideoWatched?: (index: number) => void; busy?: boolean; error?: string;
 }) {
   return <section className="today-schedule" aria-label="今日学习节目表">
-    <header className="today-heading"><div><span className="micro-label">TODAY'S PROGRAM · {schedule.date}</span><h2>今天先做这一项</h2><p>{schedule.theme}</p></div><button type="button" className="secondary-button" onClick={onGenerate} disabled={busy || readOnly}><Sparkles size={15}/>{busy ? '正在编排…' : '请 AI 重新编排'}</button></header>
+    <header className="today-heading"><div><span className="micro-label">今日计划 · {schedule.date}</span><h2>今天先做这一项</h2><p>{schedule.theme}</p></div><button type="button" className="secondary-button" onClick={onGenerate} disabled={busy || readOnly}><Sparkles size={15}/>{busy ? '正在编排…' : '请 AI 重新编排'}</button></header>
     {error && <p className="today-error" role="status">{error}</p>}
     {recommendedTask && <div className="today-recommendation"><span>实时推荐 · 已排除完成项并检查前置条件</span><strong>{recommendedTask.title}</strong><button type="button" onClick={() => onStart(recommendedTask, 'lesson')} aria-label={`开始推荐任务${recommendedTask.title}`}>开始推荐任务 <ArrowRight size={15}/></button></div>}
     {noRecommendation && <p className="today-recommendation-note" role="status">{noRecommendation}</p>}

@@ -115,7 +115,7 @@ export function InventoryScreen({ seasons = [] }: InventoryScreenProps) {
   const selected = items.find(item => item.item_id === selectedId);
 
   return <section className="personal-inventory" aria-labelledby={headingId} aria-busy={load.status === 'loading'}>
-    <header className="pi-header"><div><span className="pi-eyebrow">PERSONAL COLLECTION / 个人档案</span><h2 id={headingId}>个人收藏库</h2><p>每一件收藏，都有属于你的学习来路。</p></div><span className="pi-stamp">学习行动 · 收藏档案</span></header>
+    <header className="pi-header"><div><span className="pi-eyebrow">个人档案</span><h2 id={headingId}>个人收藏库</h2><p>每一件收藏，都有属于你的学习来路。</p></div><span className="pi-stamp">学习行动 · 收藏档案</span></header>
     {load.status === 'loading' && <p className="pi-notice" role="status">正在加载余额与收藏…</p>}
     {load.status === 'error' && <div className="pi-notice pi-error"><p role="alert">{load.message}</p><button type="button" onClick={() => setAttempt(value => value + 1)}>重试</button></div>}
     {data && <>

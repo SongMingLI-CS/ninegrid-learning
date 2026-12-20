@@ -3,15 +3,16 @@
   max-width: 100%;
   margin: 14px 0;
   padding: 14px 16px;
-  border-inline-start: 3px solid #d1bc7c;
-  background: #212822;
-  color: #f1ead4;
+  border-inline-start: 3px solid var(--amber);
+  border-radius: 10px;
+  background: var(--cream);
+  color: var(--ink);
   overflow-wrap: anywhere;
   line-height: 1.6;
 }
 .trade-recovery p { margin: 3px 0; }
-.trade-recovery small { color: #c4cbbf; font-variant-numeric: tabular-nums; }
+.trade-recovery small { color: var(--ink); font-variant-numeric: tabular-nums; }
 .trade-recovery > div { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
-.trade-recovery button { min-height: 44px; padding: 8px 14px; border: 1px solid #8c9b87; border-radius: 4px; color: #ecefe5; background: #283328; cursor: pointer; }
-.trade-recovery button:first-child { background: #d7c790; color: #141b16; }
-.trade-recovery button:focus-visible { outline: 2px solid white; outline-offset: 3px; }
+.trade-recovery button { min-height: 44px; padding: 8px 14px; border: 1px solid var(--line); border-radius: 10px; color: var(--ink); background: var(--surface); cursor: pointer; }
+.trade-recovery button:first-child { background: var(--blue); color: white; }
+.trade-recovery button:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
