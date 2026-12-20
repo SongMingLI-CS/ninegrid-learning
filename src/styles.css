@@ -150,3 +150,58 @@
 }
 .review-screen .review-storage { font-size: 14px; line-height: 1.6; color: #c2d5d0; margin: 8px 0; }
 .review-screen .review-discard { min-height: 40px; font-size: 13px; padding: 5px 0; color: #c2d5d0; }
+
+/* Keep the dense layout while giving each action an independent hit area. */
+.banner-progress .banner-edit,
+.section-controls .subtab,
+.board-footer button,
+.chain-tabs .chain-tab,
+.rewards-panel .backup-link,
+.mission-list-controls .text-button,
+.topbar-actions .text-button {
+  min-width: 28px;
+  min-height: 32px;
+}
+.banner-progress .banner-edit {
+  margin-top: 4px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.banner-progress .banner-edit svg { flex-shrink: 0; }
+.chain-tabs .chain-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  min-width: 0;
+  max-width: 100%;
+  text-align: left;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.chain-tabs .chain-tab small { white-space: nowrap; }
+.chain-tabs .chain-tab[aria-selected="true"] {
+  border-color: var(--mint);
+  color: var(--mint);
+  background: #213934;
+}
+@media (any-pointer: coarse), (max-width: 850px) {
+  .banner-progress .banner-edit,
+  .board-footer button,
+  .chain-tabs .chain-tab,
+  .rewards-panel .backup-link,
+  .mission-list-controls .text-button,
+  .topbar-actions .text-button,
+  .objective-item {
+    min-height: 44px;
+  }
+  .objective-item { align-items: center; font-size: 12px; }
+  .section-controls .subtab { min-width: 36px; min-height: 44px; }
+  .board-footer button, .rewards-panel .backup-link,
+  .mission-list-controls .text-button { font-size: 12px; }
+}
+@media (max-width: 560px) {
+  .banner-progress .banner-edit { font-size: 11px; }
+  .section-switcher .section-controls { flex-wrap: wrap; }
+}
