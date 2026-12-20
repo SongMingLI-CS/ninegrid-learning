@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { MAX_HAFVER_COINS } from './economy';
 
 const reserved = /^(?:__proto__|prototype|constructor|api[-_]?key|access[-_]?token|authorization|password|secret)$/i;
-const idSchema = z.string().min(1).max(128).regex(/^[\p{L}\p{N}_-]+$/u).refine(id => !reserved.test(id), '标识符不安全');
+export const idSchema = z.string().min(1).max(128).regex(/^[\p{L}\p{N}_-]+$/u).refine(id => !reserved.test(id), '标识符不安全');
 const text = (max = 4000) => z.string().trim().min(1).max(max);
 const dateSchema = z.iso.datetime({ offset: true });
 const unique = (values: string[]) => new Set(values).size === values.length;

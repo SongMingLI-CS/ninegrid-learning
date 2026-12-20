@@ -96,6 +96,57 @@ describe('versioned NumPy curriculum', () => {
     expect(validateCurriculumOutline(legal, { days: 28, dailyMinutes: 60 })).toBe(true);
   });
 
+  it('reserves review time and gives the smallest usable adjustment before generation', () => {
+    for (let total = 1; total < 13; total++) {
+      const short = planCurriculumBudget({ days: 1, dailyMinutes: total });
+      expect(short.feasible).toBe(false);
+      expect(short.mainlineTaskCounts).toEqual([]);
+      expect(short.suggestion).toContain('13 分钟');
+      expect(short.suggestion).toContain(`${Math.ceil(13 / total)} 天`);
+    }
+    expect(planCurriculumBudget({ days: 3, dailyMinutes: 4 }).suggestion).toContain('5 分钟');
+    expect(planCurriculumBudget({ days: 1, dailyMinutes: 13 })).toMatchObject({
+      feasible: true, reviewMinutes: 1, mainlineMinutes: 12, mainlineTaskCounts: [1], optionalMinutes: 0,
+    });
+  });
+
+  it('admits at least one valid set of task durations at every feasible capacity boundary', () => {
+    // Above the last branch threshold the maximum task counts remain fixed.
+    for (let minutes = 6; minutes <= 1440; minutes++) {
+      const budget = planCurriculumBudget({ days: 1, dailyMinutes: minutes });
+      if (!budget.feasible) continue;
+      const mandatory = budget.mainlineTaskCounts.reduce((sum, count) => sum + 12 * count, 0);
+      const branches = budget.branchChainsPerStage.reduce((sum, count) => sum + 3 * 5 * count, 0);
+      expect(mandatory + branches + budget.reviewMinutes).toBeLessThanOrEqual(minutes);
+    }
+  });
+
+  it('rejects mixed mainline and optional evidence in a single ability before requesting details', () => {
+    const outline = outlineFixture();
+    outline.nineGrid[0].taskIds.push(outline.stages[0].branches[0].tasks[0].id);
+    expect(validateCurriculumOutline(outline, { days: 28, dailyMinutes: 60 })).toBe(false);
+  });
+
+  it('bounds the generated chain and objective fields using the final campaign limits', () => {
+    const outline = outlineFixture();
+    const stage = outline.stages[0];
+    stage.title = '一'.repeat(195);
+    stage.id = 's'.repeat(123);
+    const task = stage.branches[0].tasks[2];
+    task.id = 'b'.repeat(120);
+    expect(curriculumOutlineSchema.safeParse(outline).success).toBe(true);
+    stage.title += '一';
+    expect(curriculumOutlineSchema.safeParse(outline).success).toBe(false);
+    stage.title = 'Short title';
+    stage.id += 'x';
+    expect(curriculumOutlineSchema.safeParse(outline).success).toBe(false);
+    stage.id = 's0';
+    task.id += 'x';
+    expect(curriculumOutlineSchema.safeParse(outline).success).toBe(false);
+    task.id = 'constructor';
+    expect(curriculumOutlineSchema.safeParse(outline).success).toBe(false);
+  });
+
   it('plans course size from the budget across compact, standard, short, and long goals', () => {
     const compact = planCurriculumBudget({ days: 14, dailyMinutes: 20 });
     expect(compact).toMatchObject({ feasible: true, totalMinutes: 280, reviewMinutes: 42, stageCount: 2, mainlineTaskCounts: [10, 9], branchChainsPerStage: [0, 0] });

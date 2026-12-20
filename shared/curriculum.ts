@@ -1,10 +1,15 @@
 import { z } from 'zod';
+import { idSchema as id } from './schema';
 
-const id = z.string().min(1).max(128).regex(/^[\p{L}\p{N}_-]+$/u);
+// Finalization builds a chain ID, chain title and objective ID from these values.
+// Reject an unusable outline before paying for detail batches.
+const taskId = id.max(128 - '-outcome'.length);
+const stageId = id.max(128 - '-main'.length);
+const stageTitleLimit = 200 - '主线 · '.length;
 const text = (limit = 500) => z.string().trim().min(1).max(limit);
-export const outlineTaskSchema = z.object({ id, title: text(300), knowledgePoint: text(300), minutes: z.number().int().min(5).max(90), prerequisites: z.array(id).max(30) });
+export const outlineTaskSchema = z.object({ id: taskId, title: text(300), knowledgePoint: text(300), minutes: z.number().int().min(5).max(90), prerequisites: z.array(id).max(30) });
 export const stageOutlineSchema = z.object({
-  id, title: text(300), description: text(2000), gateTaskId: id,
+  id: stageId, title: text(stageTitleLimit), description: text(2000), gateTaskId: id,
   mainline: z.array(outlineTaskSchema).min(1).max(40),
   branches: z.array(z.object({ id, title: text(200), tasks: z.array(outlineTaskSchema).min(1).max(10) })).max(6),
 });
@@ -33,26 +38,33 @@ export interface CurriculumBudgetPlan {
   suggestion?: string;
 }
 
+const MAIN_TASK_MINUTES = 12;
+const reviewAllowance = (minutes: number) => Math.max(1, Math.floor(minutes * 0.15));
+const canFitOneTask = (minutes: number) => minutes - reviewAllowance(minutes) >= MAIN_TASK_MINUTES;
+
 /** Plan curriculum density before asking a model to create any task nodes. */
 export function planCurriculumBudget(input: { days: number; dailyMinutes: number }): CurriculumBudgetPlan {
   const totalMinutes = input.days * input.dailyMinutes;
-  const reviewMinutes = Math.max(1, Math.floor(totalMinutes * 0.15));
+  const reviewMinutes = reviewAllowance(totalMinutes);
   const learningMinutes = totalMinutes - reviewMinutes;
-  if (learningMinutes < 5) {
-    const suggestedDailyMinutes = Math.max(input.dailyMinutes + 1, Math.ceil(6 / input.days));
+  if (!canFitOneTask(totalMinutes)) {
+    let minimumTotal = MAIN_TASK_MINUTES;
+    while (!canFitOneTask(minimumTotal)) minimumTotal++;
+    const suggestedDailyMinutes = Math.ceil(minimumTotal / input.days);
+    const suggestedDays = Math.ceil(minimumTotal / input.dailyMinutes);
     return {
-      feasible: false, totalMinutes, reviewMinutes, mainlineMinutes: learningMinutes, optionalMinutes: 0,
+      feasible: false, totalMinutes, reviewMinutes, mainlineMinutes: 0, optionalMinutes: 0,
       stageCount: 0, mainlineTaskCounts: [], branchChainsPerStage: [],
-      rationale: '当前总预算连一个最短的实作任务和复习都无法安排。',
-      suggestion: `将每日预算提高到至少 ${suggestedDailyMinutes} 分钟，或把周期延长到至少 ${Math.ceil(6 / input.dailyMinutes)} 天，再生成课程。`,
+      rationale: `当前预算不足以安排一个 ${MAIN_TASK_MINUTES} 分钟的主线任务和必要复习。`,
+      suggestion: `将每日预算提高到至少 ${suggestedDailyMinutes} 分钟，或把周期延长到至少 ${suggestedDays} 天，再生成课程。`,
     };
   }
-  const taskCapacity = Math.max(1, Math.min(60, Math.floor(learningMinutes / 12)));
+  const taskCapacity = Math.min(60, Math.floor(learningMinutes / MAIN_TASK_MINUTES));
   const stageCount = Math.max(1, Math.min(4, Math.ceil(taskCapacity / 15)));
   const base = Math.floor(taskCapacity / stageCount);
   const remainder = taskCapacity % stageCount;
   const mainlineTaskCounts = Array.from({ length: stageCount }, (_, index) => base + (index < remainder ? 1 : 0));
-  const mainlineMinutes = taskCapacity * 12;
+  const mainlineMinutes = taskCapacity * MAIN_TASK_MINUTES;
   const optionalMinutes = Math.max(0, totalMinutes - reviewMinutes - mainlineMinutes);
   const optionalPerStage = optionalMinutes / stageCount;
   const branches = optionalPerStage >= 45 ? 3 : optionalPerStage >= 30 ? 2 : optionalPerStage >= 15 ? 1 : 0;
@@ -84,7 +96,7 @@ export function validateCurriculumOutline(outline: CurriculumOutline, input: { d
   if (outline.stages.some((stage, index) => stage.branches.length !== budget.branchChainsPerStage[index] || stage.branches.some(branch => branch.tasks.length !== 3))) return false;
   const canonicalDensity = budget.stageCount === 4 && budget.mainlineTaskCounts.every(count => count === 15) && budget.branchChainsPerStage.every(count => count === 3);
   if (!canonicalDensity && !outline.densityRationale?.trim()) return false;
-  if (outline.nineGrid.some(grid => new Set(grid.taskIds).size !== grid.taskIds.length || grid.taskIds.some(taskId => !byId.has(taskId)) || !grid.taskIds.some(taskId => byId.get(taskId)?.track === 'main'))) return false;
+  if (outline.nineGrid.some(grid => new Set(grid.taskIds).size !== grid.taskIds.length || grid.taskIds.some(taskId => byId.get(taskId)?.track !== 'main'))) return false;
   const stageOrder = new Map(outline.stages.map((stage, index) => [stage.id, index]));
   const taskOrder = new Map<string, number>();
   for (const stage of outline.stages) {
