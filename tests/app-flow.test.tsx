@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
-import { completeTask, createProgressForCampaign, markSelfChecked, setEvidence, updateObjective } from '../src/lib/engine';
+import { completeTask, createProgressForCampaign, markSelfChecked, rateReview, setEvidence, updateObjective } from '../src/lib/engine';
 import { createInitialState, exportState, setStorageScope } from '../src/lib/storage';
 import { NUMPY_DEMO_CAMPAIGN } from '../src/lib/numpyDemo';
 
@@ -21,6 +21,48 @@ function openFirstNumpyTask() {
 describe('NumPy learning flow in the interface', () => {
   beforeEach(() => { window.localStorage.clear(); stubOfflineApi(); });
   afterEach(() => { cleanup(); setStorageScope(); vi.unstubAllGlobals(); });
+
+  it('keeps guest rewards local and routes to a usable archive', async () => {
+    vi.stubGlobal('scrollTo', vi.fn());
+    render(<App/>);
+    expect(await screen.findByText('访客 · 本机模式')).toBeTruthy();
+    expect(screen.queryByText('固定服务器余额')).toBeNull();
+    expect(screen.queryByRole('button', { name: '进入完整仓库' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '查看本机学习档案' }));
+    expect(await screen.findByRole('heading', { name: '学习记录与备份' })).toBeTruthy();
+  });
+
+  it('keeps focus in settings and restores the opener on Escape', async () => {
+    render(<App/>);
+    const trigger = await screen.findByRole('button', { name: '连接设置' });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('counts an earlier forgotten review even when spaced repetition resets', async () => {
+    let state = createInitialState();
+    state.campaign = NUMPY_DEMO_CAMPAIGN;
+    state.progress = createProgressForCampaign(NUMPY_DEMO_CAMPAIGN);
+    const task = NUMPY_DEMO_CAMPAIGN.stages[0].tasks[0];
+    state.progress[task.id] = {
+      completedObjectives: task.objectives.map(item => item.id),
+      evidence: '记录了每个维度的长度，并在数组上运行求和核对预测。', status: 'active',
+    };
+    state = completeTask(state, task.id, 'self', new Date(Date.now() - 5 * 86400000));
+    state = rateReview(state, task.id, 1, new Date(Date.now() - 3 * 86400000), { answer: '第一次没有独立想起来。' });
+    expect(state.reviews[0].repetitions).toBe(0);
+    window.localStorage.setItem('ninegrid.learning.v1', exportState(state));
+    render(<App/>);
+    const nav = await screen.findByRole('navigation', { name: '主导航' });
+    fireEvent.click(within(nav).getByRole('button', { name: '今日节目表' }));
+    fireEvent.click(await screen.findByRole('button', { name: `开始复习${task.title}` }));
+    expect(screen.getByText('第 2 次回访')).toBeTruthy();
+  });
 
   it('returns focus after closing mobile navigation and dismisses it on outside input', async () => {
     render(<App/>);

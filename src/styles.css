@@ -112,7 +112,7 @@ textarea[readonly], textarea:disabled { background: var(--soft); }
 .brand-mark span:nth-child(3n+2), .account-logo-grid i:nth-child(3n+2) { background: #8398ed; }
 .brand-mark span:nth-child(3), .account-logo-grid i:nth-child(3) { background: #ffa839; transform: translateY(-3px); }
 .brand-mark span:nth-child(5), .account-logo-grid i:nth-child(5) { background: #6857c9; }
-.main-nav { min-width: 0; gap: 2px; }
+.main-nav { min-width: 0; gap: 2px; flex-wrap: wrap; }
 .nav-link { flex: none; padding: 9px; white-space: nowrap; gap: 6px; color: var(--body); font-size: 14px; }
 .nav-link.active { background: var(--blue-light); color: var(--blue-dark); font-weight: 650; }
 .nav-count, .quick-review b {
@@ -129,6 +129,7 @@ textarea[readonly], textarea:disabled { background: var(--soft); }
 .account-identity small { display: none; }
 .account-identity:hover { color: var(--red); }
 .account-identity span { max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.guest-notice { color: var(--muted); font-size: 14px; }
 .connection-pill { color: var(--muted); margin-left: 6px; flex: none; font-size: 13px; gap: 6px; }
 .connection-dot, .service-dot {
   display: inline-block; width: 7px; height: 7px; flex: none; border-radius: 50%; background: #9ea8c0;
@@ -169,6 +170,8 @@ textarea[readonly], textarea:disabled { background: var(--soft); }
   .brand { margin-right: 5px; }
   .topbar-actions { gap: 0; }
   .connection-pill { display: none; }
+  .topbar-actions:has(.guest-notice) { flex-wrap: wrap; column-gap: 4px; }
+  .guest-notice { flex-basis: 100%; order: 1; text-align: right; padding-right: 12px; font-size: 13px; }
   .main-nav.nav-open { grid-template-columns: repeat(2,minmax(0,1fr)); padding: 10px; }
   .topbar-actions .campaign-switch { width: min(35vw, 100% - 88px); min-width: 62px; }
   .account-identity svg { display: none; }
@@ -693,4 +696,29 @@ body:has(.modal-backdrop) { overflow: hidden; }
   .archive-task { grid-template-columns: minmax(0,1fr) auto; }
   .archive-task .task-dot { display: none; }
   .timeline-stage { gap: 8px; }
+}
+
+@media (max-width: 950px) {
+  .warehouse-page .wh-total { flex-wrap: wrap; }
+}
+
+@media (forced-colors: active) {
+  .brand-mark span:nth-child(n), .account-logo-grid i:nth-child(n), .progress-track i, .vault-summary-track i {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+  .progress-track, .vault-summary-track { outline: 1px solid CanvasText; }
+  .stage-selected, .mission-active, .rating-option.rating-selected,
+  .chain-tab[aria-selected=true], .nav-link.active, .subtab.selected,
+  .account-switch button[aria-pressed=true] {
+    outline: 2px solid Highlight;
+    outline-offset: -4px;
+    text-decoration: underline;
+  }
+  .app-shell :focus-visible, .account-gate :focus-visible {
+    outline: 3px solid Highlight;
+    outline-offset: 2px;
+  }
+  .objective-item input { position: static; opacity: 1; }
+  .custom-check { display: none; }
 }
