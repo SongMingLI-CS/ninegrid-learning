@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Express, Request } from 'express';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { campaignSchema, goalInputSchema } from '../shared/schema';
 import { curriculumOutlineSchema } from '../shared/curriculum';
 import type { Campaign, LearningState } from '../shared/types';
@@ -11,15 +11,27 @@ type DraftRow = {
 };
 const ownerOf = (req: Request) => (req.session as typeof req.session & { userId?: string }).userId;
 const publicDraft = (row: DraftRow) => ({ id: row.id, input: row.input, rulesVersion: row.rules_version, outline: row.outline, batches: row.batches, status: row.status, progress: row.progress, failure: row.failure, revision: row.revision, expiresAt: row.expires_at, ...(row.final_campaign ? { finalCampaign: row.final_campaign } : {}), ...(row.activated_season_id ? { activatedSeasonId: row.activated_season_id } : {}) });
-const validId = (value: string) => /^[0-9a-f-]{36}$/i.test(value);
+const validId = (value: string) => /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
 const MAX_DRAFT_BYTES = 2_000_000;
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value ?? null), 'utf8');
+
+const inactive = (status: string) => status === 'failed' || status === 'cancelled';
+const limitError = { code: 'DRAFT_LIMIT', error: '账号已有 3 个未完成的生成草稿。请恢复、取消或完成其中一个。' };
+
+// All callers lock the owner before the draft, including reactivation via PATCH.
+async function atCapacity(client: PoolClient, owner: string | undefined) {
+  const count = await client.query<{ count: string }>(`SELECT count(*)::text AS count FROM generation_drafts
+    WHERE owner_user_id=$1 AND expires_at>now() AND status NOT IN ('activated','failed','cancelled')`, [owner]);
+  return Number(count.rows[0].count) >= 3;
+}
 
 export function mountGenerationDraftRoutes(app: Express, { pool }: { pool: Pool }): void {
   app.get('/api/generation-drafts', async (req, res, next) => {
     try {
-      await pool.query("DELETE FROM generation_drafts WHERE owner_user_id=$1 AND expires_at < now() AND status <> 'activated'", [ownerOf(req)]);
-      const result = await pool.query<DraftRow>(`SELECT * FROM generation_drafts WHERE owner_user_id=$1 ORDER BY updated_at DESC LIMIT 5`, [ownerOf(req)]);
+      await pool.query("DELETE FROM generation_drafts WHERE owner_user_id=$1 AND expires_at <= now() AND status <> 'activated'", [ownerOf(req)]);
+      const result = await pool.query<DraftRow>(`SELECT * FROM generation_drafts
+        WHERE owner_user_id=$1 AND status<>'activated' AND expires_at>now()
+        ORDER BY CASE WHEN status IN ('failed','cancelled') THEN 1 ELSE 0 END, updated_at DESC, id DESC LIMIT 5`, [ownerOf(req)]);
       res.json({ drafts: result.rows.map(publicDraft) });
     } catch (error) { next(error); }
   });
@@ -28,22 +40,46 @@ export function mountGenerationDraftRoutes(app: Express, { pool }: { pool: Pool 
     if (jsonBytes(req.body) > MAX_DRAFT_BYTES) { res.status(413).json({ code: 'DRAFT_TOO_LARGE', error: '课程草稿超过 2 MB 限额。请减少材料或拆成更小课程。' }); return; }
     const parsed = goalInputSchema.safeParse(req.body?.input);
     if (!parsed.success || req.body?.rulesVersion !== 4) { res.status(400).json({ code: 'INVALID_DRAFT', error: '草稿输入或课程规则版本无效。' }); return; }
+    const requestedId: unknown = req.body.draftId;
+    if (requestedId !== undefined && (typeof requestedId !== 'string' || !validId(requestedId))) {
+      res.status(400).json({ code: 'INVALID_DRAFT' }); return;
+    }
     const fingerprintBase = createHash('sha256').update(JSON.stringify({ input: parsed.data, rulesVersion: 4 })).digest('hex');
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
       // Serialize account-level count/volume limits for different simultaneous inputs.
       await client.query('SELECT id FROM users WHERE id=$1 FOR UPDATE', [ownerOf(req)]);
-      await client.query("DELETE FROM generation_drafts WHERE owner_user_id=$1 AND status <> 'activated' AND expires_at < now()", [ownerOf(req)]);
-      const found = await client.query<DraftRow>('SELECT * FROM generation_drafts WHERE owner_user_id=$1 AND input_fingerprint=$2 FOR UPDATE', [ownerOf(req), fingerprintBase]);
+      await client.query("DELETE FROM generation_drafts WHERE owner_user_id=$1 AND status <> 'activated' AND expires_at <= now()", [ownerOf(req)]);
+      // Activations keep their original fingerprint for replay. Later generations
+      // can have a salted fingerprint, so match the normalized JSONB input itself.
+      // A client resuming a particular draft must never silently create a replacement.
+      const params = [ownerOf(req), JSON.stringify(parsed.data)];
+      const filter = requestedId ? 'AND id=$3' : '';
+      if (typeof requestedId === 'string') params.push(requestedId);
+      const found = await client.query<DraftRow>(`SELECT * FROM generation_drafts
+        WHERE owner_user_id=$1 AND status<>'activated' AND rules_version=4 AND input=$2::jsonb ${filter}
+        ORDER BY CASE WHEN status IN ('failed','cancelled') THEN 1 ELSE 0 END, updated_at DESC, id DESC
+        LIMIT 1 FOR UPDATE`, params);
       const existing = found.rows[0];
-      if (existing && existing.status !== 'activated') {
-        const updated = await client.query<DraftRow>(`UPDATE generation_drafts SET status=CASE WHEN status IN ('failed','cancelled') THEN 'partial' ELSE status END, updated_at=now(), expires_at=now()+interval '30 days', revision=revision+1 WHERE id=$1 RETURNING *`, [existing.id]);
-        await client.query('COMMIT'); res.json({ draft: publicDraft(updated.rows[0]), reused: true }); return;
+      if (requestedId && !existing) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ code: 'DRAFT_TARGET_MISMATCH', error: '所选草稿已不可恢复或输入已变更。请重新读取草稿。' }); return;
       }
-      const fingerprint = existing ? createHash('sha256').update(`${fingerprintBase}:${randomUUID()}`).digest('hex') : fingerprintBase;
-      const count = await client.query<{ count: string }>("SELECT count(*)::text AS count FROM generation_drafts WHERE owner_user_id=$1 AND status NOT IN ('activated','failed','cancelled')", [ownerOf(req)]);
-      if (Number(count.rows[0]?.count ?? 0) >= 3) { await client.query('ROLLBACK'); res.status(429).json({ code: 'DRAFT_LIMIT', error: '账号已有 3 个未完成的生成草稿；请恢复、取消或完成其中一个。' }); return; }
+      if ((!existing || inactive(existing.status)) && await atCapacity(client, ownerOf(req))) {
+        await client.query('ROLLBACK'); res.status(429).json(limitError); return;
+      }
+      if (existing) {
+        // Looking up an active generation is a read. Bumping its revision on every
+        // resume would invalidate another device's in-flight batch for no reason.
+        const updated = inactive(existing.status)
+          ? (await client.query<DraftRow>(`UPDATE generation_drafts SET status='partial', failure=NULL,
+              updated_at=now(), expires_at=now()+interval '30 days', revision=revision+1 WHERE id=$1 RETURNING *`, [existing.id])).rows[0]
+          : existing;
+        await client.query('COMMIT'); res.json({ draft: publicDraft(updated), reused: true }); return;
+      }
+      const prior = await client.query('SELECT id FROM generation_drafts WHERE owner_user_id=$1 AND input_fingerprint=$2', [ownerOf(req), fingerprintBase]);
+      const fingerprint = prior.rows.length ? createHash('sha256').update(fingerprintBase + ':' + randomUUID()).digest('hex') : fingerprintBase;
       const inserted = await client.query<DraftRow>(`INSERT INTO generation_drafts (id,owner_user_id,input_fingerprint,input,rules_version,status)
         VALUES ($1,$2,$3,$4,4,'pending') RETURNING *`, [randomUUID(), ownerOf(req), fingerprint, JSON.stringify(parsed.data)]);
       await client.query('COMMIT'); res.status(201).json({ draft: publicDraft(inserted.rows[0]), reused: false });
@@ -60,7 +96,8 @@ export function mountGenerationDraftRoutes(app: Express, { pool }: { pool: Pool 
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const result = await client.query<DraftRow>('SELECT * FROM generation_drafts WHERE id=$1 AND owner_user_id=$2 FOR UPDATE', [req.params.id, ownerOf(req)]);
+      await client.query('SELECT id FROM users WHERE id=$1 FOR UPDATE', [ownerOf(req)]);
+      const result = await client.query<DraftRow>("SELECT * FROM generation_drafts WHERE id=$1 AND owner_user_id=$2 AND (status='activated' OR expires_at>now()) FOR UPDATE", [req.params.id, ownerOf(req)]);
       const old = result.rows[0];
       if (!old) { await client.query('ROLLBACK'); res.status(404).json({ code: 'DRAFT_NOT_FOUND' }); return; }
       if (old.status === 'activated') { await client.query('ROLLBACK'); res.status(409).json({ code: 'DRAFT_ALREADY_ACTIVATED' }); return; }
@@ -79,6 +116,9 @@ export function mountGenerationDraftRoutes(app: Express, { pool }: { pool: Pool 
       const checkedFinal = finalCampaign === null || finalCampaign === undefined ? undefined : campaignSchema.safeParse(finalCampaign);
       if (checkedFinal && (!checkedFinal.success || checkedFinal.data.goal !== (old.input as any).goal || checkedFinal.data.sourceMaterial !== (old.input as any).sourceMaterial)) { await client.query('ROLLBACK'); res.status(400).json({ code: 'INVALID_FINAL_CAMPAIGN' }); return; }
       const status = req.body?.status ?? old.status;
+      if (inactive(old.status) && !inactive(status) && await atCapacity(client, ownerOf(req))) {
+        await client.query('ROLLBACK'); res.status(429).json(limitError); return;
+      }
       if (old.final_campaign && status !== 'awaiting-confirmation') { await client.query('ROLLBACK'); res.status(409).json({ code: 'DRAFT_FINAL_STATUS_LOCKED' }); return; }
       if (old.final_campaign && finalCampaign && JSON.stringify(old.final_campaign) !== JSON.stringify(finalCampaign)) { await client.query('ROLLBACK'); res.status(409).json({ code: 'DRAFT_FINAL_CAMPAIGN_LOCKED' }); return; }
       if (status === 'awaiting-confirmation' && !finalCampaign) { await client.query('ROLLBACK'); res.status(400).json({ code: 'FINAL_CAMPAIGN_REQUIRED' }); return; }
@@ -100,7 +140,7 @@ export function mountGenerationDraftRoutes(app: Express, { pool }: { pool: Pool 
       await client.query('SELECT id FROM users WHERE id=$1 FOR UPDATE', [ownerOf(req)]);
       const selection = await client.query<{season_id:string|null;revision:number}>('SELECT season_id,revision FROM user_current_seasons WHERE user_id=$1 FOR UPDATE', [ownerOf(req)]);
       const selectionRevision = Number(selection.rows[0]?.revision ?? 0);
-      const found = await client.query<DraftRow>('SELECT * FROM generation_drafts WHERE id=$1 AND owner_user_id=$2 FOR UPDATE', [req.params.id, ownerOf(req)]);
+      const found = await client.query<DraftRow>("SELECT * FROM generation_drafts WHERE id=$1 AND owner_user_id=$2 AND (status='activated' OR expires_at>now()) FOR UPDATE", [req.params.id, ownerOf(req)]);
       const draft = found.rows[0];
       if (!draft) { await client.query('ROLLBACK'); res.status(404).json({ code: 'DRAFT_NOT_FOUND' }); return; }
       if (draft.activated_season_id) {

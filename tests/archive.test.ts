@@ -205,6 +205,54 @@ describe('server-owned learning archives', () => {
     await pool.end(); await rm(directory, { recursive: true, force: true });
   });
 
+  it('resumes the second generation after the first activation without using another slot', async () => {
+    const { app, pool, directory } = await fixture();
+    const { goal, level, days, dailyMinutes, ultimateReward } = NUMPY_DEMO_CAMPAIGN;
+    const input = { goal, level, days, dailyMinutes, ultimateReward };
+    const create = () => request(app).post('/api/generation-drafts').send({ input, rulesVersion: 4 });
+    try {
+      const first = (await create().expect(201)).body.draft;
+      await request(app).patch('/api/generation-drafts/' + first.id)
+        .send({ revision: 1, status: 'awaiting-confirmation', finalCampaign: NUMPY_DEMO_CAMPAIGN }).expect(200);
+      await request(app).post('/api/generation-drafts/' + first.id + '/activate').expect(201);
+      const second = (await create().expect(201)).body.draft;
+      expect(second.id).not.toBe(first.id);
+      const checkpoint = await request(app).patch('/api/generation-drafts/' + second.id)
+        .send({ revision: 1, status: 'partial', progress: { completedTasks: 5 } }).expect(200);
+      const resume = await create().expect(200);
+      expect(resume.body).toMatchObject({ reused: true, draft: {
+        id: second.id, revision: checkpoint.body.draft.revision, progress: { completedTasks: 5 },
+      } });
+      const list = await request(app).get('/api/generation-drafts').expect(200);
+      expect(list.body.drafts.map((item: { id: string }) => item.id)).toEqual([second.id]);
+    } finally {
+      await pool.end();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces the same account limit on revival through POST and PATCH', async () => {
+    const { app, pool, directory } = await fixture();
+    const { goal, level, days, dailyMinutes, ultimateReward } = NUMPY_DEMO_CAMPAIGN;
+    const create = (i: number) => request(app).post('/api/generation-drafts').send({
+      input: { goal: goal + i, level, days, dailyMinutes, ultimateReward }, rulesVersion: 4,
+    });
+    try {
+      const first = (await create(0).expect(201)).body.draft;
+      const endpoint = '/api/generation-drafts/' + first.id;
+      const cancelled = (await request(app).patch(endpoint).send({ revision: 1, status: 'cancelled' }).expect(200)).body.draft;
+      for (let i = 1; i <= 3; i++) await create(i).expect(201);
+      expect((await create(0).expect(429)).body.code).toBe('DRAFT_LIMIT');
+      const blocked = await request(app).patch(endpoint).send({ revision: cancelled.revision, status: 'partial' }).expect(429);
+      expect(blocked.body.code).toBe('DRAFT_LIMIT');
+      const stored = await pool.query('SELECT status, revision FROM generation_drafts WHERE id=$1', [first.id]);
+      expect(stored.rows[0]).toEqual({ status: 'cancelled', revision: cancelled.revision });
+    } finally {
+      await pool.end();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it('binds one non-sellable season collectible to the final verified project and deduplicates regenerated targets', async () => {
     const { app, pool, directory } = await fixture();
     const owner = '00000000-0000-4000-8000-000000000001';
