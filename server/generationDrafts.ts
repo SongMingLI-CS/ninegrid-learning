@@ -2,7 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Express, Request } from 'express';
 import type { Pool, PoolClient } from 'pg';
 import { campaignSchema, goalInputSchema } from '../shared/schema';
-import { curriculumOutlineSchema } from '../shared/curriculum';
+import { isDeepStrictEqual } from 'node:util';
+import { checkpointError } from './draftCheckpoint';
+import { seasonRewardKey } from './campaignBuilder';
 import type { Campaign, LearningState } from '../shared/types';
 
 type DraftRow = {
@@ -107,9 +109,11 @@ export function mountGenerationDraftRoutes(app: Express, { pool }: { pool: Pool 
       if (old.status === 'activated') { await client.query('ROLLBACK'); res.status(409).json({ code: 'DRAFT_ALREADY_ACTIVATED' }); return; }
       if (req.body.revision !== old.revision) { await client.query('ROLLBACK'); res.status(409).json({ code: 'DRAFT_REVISION_CONFLICT', revision: old.revision, error: '草稿已在另一设备更新。请重新读取后恢复，当前提交未覆盖服务器内容。' }); return; }
       const outline = req.body?.outline ?? old.outline;
-      if (outline && !curriculumOutlineSchema.safeParse(outline).success) { await client.query('ROLLBACK'); res.status(400).json({ code: 'INVALID_DRAFT_OUTLINE' }); return; }
+      if (old.outline && req.body.outline !== undefined && !isDeepStrictEqual(old.outline, outline)) {
+        await client.query('ROLLBACK'); res.status(409).json({ code: 'DRAFT_OUTLINE_LOCKED', error: '已保存的大纲不能被替换，请重新读取草稿。' }); return;
+      }
       const batches = { ...(old.batches ?? {}) } as Record<string, Record<string, unknown>>;
-      if (req.body?.batch) {
+      if (req.body?.batch != null) {
         const batch = req.body.batch as { stageId?: unknown; chainId?: unknown; batchKey?: unknown; tasks?: unknown };
         if (typeof batch.stageId !== 'string' || typeof batch.chainId !== 'string' || typeof batch.batchKey !== 'string' || !Array.isArray(batch.tasks) || batch.tasks.length < 1 || batch.tasks.length > 5 || JSON.stringify(batch).length > 200_000) { await client.query('ROLLBACK'); res.status(400).json({ code: 'INVALID_DRAFT_BATCH' }); return; }
         const key = `${batch.stageId}/${batch.chainId}/${batch.batchKey}`;
@@ -124,12 +128,28 @@ export function mountGenerationDraftRoutes(app: Express, { pool }: { pool: Pool 
         await client.query('ROLLBACK'); res.status(429).json(limitError); return;
       }
       if (old.final_campaign && status !== 'awaiting-confirmation') { await client.query('ROLLBACK'); res.status(409).json({ code: 'DRAFT_FINAL_STATUS_LOCKED' }); return; }
-      if (old.final_campaign && finalCampaign && JSON.stringify(old.final_campaign) !== JSON.stringify(finalCampaign)) { await client.query('ROLLBACK'); res.status(409).json({ code: 'DRAFT_FINAL_CAMPAIGN_LOCKED' }); return; }
+      if (old.final_campaign && finalCampaign && !isDeepStrictEqual(old.final_campaign, finalCampaign)) { await client.query('ROLLBACK'); res.status(409).json({ code: 'DRAFT_FINAL_CAMPAIGN_LOCKED' }); return; }
       if (status === 'awaiting-confirmation' && !finalCampaign) { await client.query('ROLLBACK'); res.status(400).json({ code: 'FINAL_CAMPAIGN_REQUIRED' }); return; }
       const progress = req.body?.progress ?? old.progress;
       const failure = req.body?.failure ?? null;
       const stored = { input: old.input, rulesVersion: old.rules_version, outline: outline ?? null, batches, status, progress: progress ?? {}, failure, finalCampaign: finalCampaign ?? null };
       if (jsonBytes(stored) > MAX_DRAFT_BYTES) { await client.query('ROLLBACK'); res.status(413).json({ code: 'DRAFT_TOO_LARGE', error: '合并后的课程草稿超过 2 MB 限额；此前已保存的草稿保持不变。请缩短材料或删除不需要的批次。' }); return; }
+      if (!old.final_campaign && checkedFinal?.success && checkedFinal.data.curriculumRulesVersion === 4 && !outline) {
+        // Newly generated v4 courses have a saved plan. Earlier finished direct
+        // submissions remain readable, including previously stored previews.
+        await client.query('ROLLBACK'); res.status(400).json({ code: 'INVALID_DRAFT_OUTLINE', error: '请先保存这门课的大纲与任务批次。' }); return;
+      }
+      if (finalCampaign && status !== 'awaiting-confirmation') {
+        await client.query('ROLLBACK'); res.status(400).json({ code: 'INVALID_DRAFT_STATUS' }); return;
+      }
+      // Check the merged size first, including older stored drafts. A status-only
+      // cancellation must remain possible even for a damaged legacy checkpoint.
+      if (req.body.outline !== undefined || req.body.batch !== undefined || checkedFinal?.success) {
+        const code = checkpointError({ input: old.input, outline, batches, finalCampaign: checkedFinal?.data });
+        if (code) {
+          await client.query('ROLLBACK'); res.status(400).json({ code, error: '大纲、任务批次或蓝图不一致，原草稿已保留。' }); return;
+        }
+      }
       const updated = await client.query<DraftRow>(`UPDATE generation_drafts SET outline=$1,batches=$2,status=$3,progress=$4,failure=$5,final_campaign=$6,revision=revision+1,updated_at=now(),expires_at=now()+interval '30 days' WHERE id=$7 AND owner_user_id=$8 RETURNING *`, [outline ? JSON.stringify(outline) : null, JSON.stringify(batches), status, JSON.stringify(progress ?? {}), failure ? JSON.stringify(failure) : null, finalCampaign ? JSON.stringify(finalCampaign) : null, old.id, ownerOf(req)]);
       await client.query('COMMIT'); res.json({ draft: publicDraft(updated.rows[0]) });
     } catch (error) { await client.query('ROLLBACK').catch(() => undefined); next(error); }
@@ -177,8 +197,11 @@ export function mountGenerationDraftRoutes(app: Express, { pool }: { pool: Pool 
         await client.query('ROLLBACK');
         res.status(409).json({ code: 'DRAFT_TARGET_MISMATCH', error: '课程与预览不一致，请重新读取草稿。' }); return;
       }
-      const input = draft.input as { goal: string; sourceMaterial?: string; desiredArtifact?: string; ultimateReward: string; language?: string };
-      const rewardKey = createHash('sha256').update(JSON.stringify({ goal: input.goal.trim(), sourceMaterial: input.sourceMaterial?.trim() ?? '', desiredArtifact: input.desiredArtifact?.trim() ?? input.ultimateReward.trim(), language: input.language ?? 'mixed', version: 1 })).digest('hex');
+      const input = goalInputSchema.safeParse(draft.input);
+      if (!input.success || checkpointError({ input: input.data, outline: draft.outline, batches: draft.batches, finalCampaign: submittedCampaign })) {
+        await client.query('ROLLBACK'); res.status(409).json({ code: 'DRAFT_TARGET_MISMATCH', error: '蓝图与已保存的课程内容不一致，请重新核对。' }); return;
+      }
+      const rewardKey = seasonRewardKey(input.data);
       const finalTaskId = submittedCampaign.stages.at(-1)?.gateTaskIds?.[0];
       const campaign: Campaign = {
         ...submittedCampaign,

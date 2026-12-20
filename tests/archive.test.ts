@@ -320,6 +320,46 @@ describe('server-owned learning archives', () => {
     await pool.end(); await rm(directory, { recursive: true, force: true });
   });
 
+  it('keeps draft revisions unchanged when a saved lesson or final preview disagrees with the outline', async () => {
+    const { app, pool, directory } = await fixture();
+    try {
+      const input = { goal: 'Explain a synthetic array', level: 'beginner', days: 1, dailyMinutes: 13, ultimateReward: 'Sum columns' };
+      const node = { id: 'first', title: 'Summing columns', knowledgePoint: 'Axis', minutes: 12, prerequisites: [] };
+      const outline = {
+        title: 'Arrays', subtitle: 'One stage', prerequisites: [], densityRationale: 'Limited time',
+        stages: [{ id: 'single', title: 'Stage', description: 'Start', gateTaskId: node.id, mainline: [node], branches: [] }],
+        seasonalCollectible: { name: 'Prize', story: 'Story', appearance: 'Box', abilityOutcome: 'Explain axes' },
+        nineGrid: Array.from({ length: 9 }, (_, i) => ({ id: 'g' + i, title: 'Grid', ability: 'Sum', value: 'Check', taskIds: [node.id] })),
+      };
+      const lesson = { ...NUMPY_DEMO_CAMPAIGN.stages[0].tasks[0], ...node, xp: 0, reward: undefined,
+        track: 'main', chainId: 'single-main', unlockAfter: [], deliverable: 'Total', objectives: [{ id: 'first-outcome', text: 'Total' }] };
+      const batch = { stageId: 'single', chainId: lesson.chainId, batchKey: '0-first', tasks: [lesson] };
+      const { body: { draft } } = await request(app).post('/api/generation-drafts').send({ input, rulesVersion: 4 }).expect(201);
+      const path = '/api/generation-drafts/' + draft.id;
+      const patch = (revision: number, content: object) => request(app).patch(path).send({ revision, ...content });
+      await patch(1, { batch }).expect(400);
+      await patch(1, { outline: { ...outline, nineGrid: outline.nineGrid.map(cell => ({ ...cell, taskIds: ['elsewhere'] })) } }).expect(400);
+      await patch(1, { outline, status: 'partial' }).expect(200);
+      for (const change of [{ stageId: 'other' }, { chainId: 'other' }, { batchKey: '5-first' }, { tasks: [lesson, lesson] },
+        { tasks: [{ ...lesson, minutes: 13 }] }, { tasks: [{ ...lesson, prerequisites: ['missing'] }] },
+        { tasks: [{ ...lesson, title: 'Other title' }] }, { tasks: [{ ...lesson, track: 'branch' }] }]) {
+        await patch(2, { batch: { ...batch, ...change } }).expect(400);
+      }
+      await patch(2, { batch }).expect(200);
+      await patch(3, { batch }).expect(409);
+      await patch(3, { outline: { ...outline, title: 'Replacement' } }).expect(409);
+      const unrelated = { ...NUMPY_DEMO_CAMPAIGN, ...input };
+      await patch(3, { finalCampaign: unrelated, status: 'awaiting-confirmation' }).expect(400);
+      const saved = (await request(app).get('/api/generation-drafts').expect(200)).body.drafts[0];
+      expect(saved).toMatchObject({ revision: 3, status: 'partial', outline: { title: 'Arrays' } });
+      expect(Object.keys(saved.batches)).toEqual(['single/single-main/0-first']);
+      expect(saved.finalCampaign).toBeUndefined();
+    } finally {
+      await pool.end();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it('rejects a merged oversized draft atomically while preserving the saved revision and batches', async () => {
     const { app, pool, directory } = await fixture();
     const owner = '00000000-0000-4000-8000-000000000001';

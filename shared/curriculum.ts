@@ -84,12 +84,14 @@ export function validateCurriculumOutline(outline: CurriculumOutline, input: { d
     ...stage.branches.flatMap(branch => branch.tasks.map(task => ({ ...task, track: 'branch' as const, chainId: branch.id, stageId: stage.id }))),
   ]);
   const structuralIds = [
+    'curriculum-draft',
     ...outline.stages.map(stage => stage.id),
     ...outline.stages.flatMap(stage => [
       `${stage.id}-main`, ...stage.branches.map(branch => branch.id),
     ]),
-    ...tasks.map(task => task.id), ...outline.nineGrid.map(grid => grid.id),
+    ...tasks.flatMap(task => [task.id, `${task.id}-outcome`]), ...outline.nineGrid.map(grid => grid.id),
   ];
+  if (outline.stages.some(stage => stage.gateTaskId.length > 128 - '-field-notes'.length)) return false;
   if (new Set(structuralIds).size !== structuralIds.length) return false;
   const byId = new Map(tasks.map(task => [task.id, task]));
   if (outline.stages.some((stage, index) => stage.mainline.length !== budget.mainlineTaskCounts[index] || !stage.mainline.some(task => task.id === stage.gateTaskId))) return false;

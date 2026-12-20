@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { assembleCourse, campaignWithFreshIds } from '../server/campaignBuilder';
+import { checkpointError } from '../server/draftCheckpoint';
+import type { Task } from '../shared/types';
 import { NUMPY_DEMO_CAMPAIGN } from '../src/lib/numpyDemo';
 import { campaignSchema } from '../shared/schema';
 import { curriculumOutlineSchema, validateCurriculumOutline } from '../shared/curriculum';
@@ -124,6 +127,71 @@ describe('versioned NumPy curriculum', () => {
   it('rejects mixed mainline and optional evidence in a single ability before requesting details', () => {
     const outline = outlineFixture();
     outline.nineGrid[0].taskIds.push(outline.stages[0].branches[0].tasks[0].id);
+    expect(validateCurriculumOutline(outline, { days: 28, dailyMinutes: 60 })).toBe(false);
+  });
+
+  it('reserves the campaign and generated objective identifiers before requesting lessons', () => {
+    const outline = outlineFixture();
+    const input = { days: 28, dailyMinutes: 60 };
+    expect(validateCurriculumOutline(outline, input)).toBe(true);
+    outline.nineGrid[0].id = 'curriculum-draft';
+    expect(validateCurriculumOutline(outline, input)).toBe(false);
+    outline.nineGrid[0].id = `${outline.stages[0].mainline[0].id}-outcome`;
+    expect(validateCurriculumOutline(outline, input)).toBe(false);
+  });
+
+  it('checks the saved 96-task course by content and graph after server IDs change', () => {
+    const outline = outlineFixture();
+    const input = { goal: 'Study arrays', level: 'beginner', days: 28, dailyMinutes: 60, ultimateReward: 'Explain axes' };
+    const batches: Record<string, { stageId: string; chainId: string; batchKey: string; tasks: Task[] }> = {};
+    const stages = outline.stages.map(stage => {
+      const tasks: Task[] = [];
+      for (const chain of [{ id: stage.id + '-main', tasks: stage.mainline }, ...stage.branches]) {
+        for (let offset = 0; offset < chain.tasks.length; offset += 5) {
+          const part: Task[] = chain.tasks.slice(offset, offset + 5).map(node => ({
+            ...node, brief: 'Perform ' + node.title, curiosity: 'Why?', kind: node.id === stage.gateTaskId ? 'boss' : 'practice',
+            xp: 0, acceptance: 'Check the total', deliverable: 'Sums', steps: ['Plan', 'Compare'], resources: [],
+            track: chain.id === stage.id + '-main' ? 'main' : 'branch', chainId: chain.id,
+            objectives: [{ id: node.id + '-outcome', text: 'Sums' }], unlockAfter: [], hint: 'Count', recallQuestion: 'How?',
+          }));
+          const batchKey = offset + '-' + part.map(task => task.id).join('_');
+          batches[[stage.id, chain.id, batchKey].join('/')] = { stageId: stage.id, chainId: chain.id, batchKey, tasks: part };
+          tasks.push(...part);
+        }
+      }
+      return { id: stage.id, tasks };
+    });
+    const result = assembleCourse(input, outline, stages);
+    if (!result.ok) throw new Error(result.code);
+    const finalCampaign = campaignWithFreshIds(result.campaign);
+    const saved = { input, outline, batches, finalCampaign };
+    expect(Object.keys(batches)).toHaveLength(24);
+    expect(checkpointError(JSON.parse(JSON.stringify(saved)))).toBeNull();
+    expect(checkpointError({ ...saved, finalCampaign: campaignWithFreshIds(result.campaign) })).toBeNull();
+    const incomplete = structuredClone(batches);
+    delete incomplete[Object.keys(incomplete)[3]];
+    expect(checkpointError({ ...saved, batches: incomplete })).toBe('INVALID_FINAL_CAMPAIGN');
+    const partial = structuredClone(batches);
+    Object.values(partial)[1].tasks.pop();
+    expect(checkpointError({ ...saved, batches: partial })).toBe('INVALID_DRAFT_BATCH');
+    const reversed = structuredClone(batches);
+    Object.values(reversed)[0].tasks.reverse();
+    expect(checkpointError({ ...saved, batches: reversed })).toBe('INVALID_DRAFT_BATCH');
+    const other = structuredClone(finalCampaign);
+    other.stages[0].tasks[0].steps[0] = 'Changed after preview';
+    expect(checkpointError({ ...saved, finalCampaign: other })).toBe('INVALID_FINAL_CAMPAIGN');
+    const link = structuredClone(finalCampaign);
+    link.nineGrid![0].unlockTaskIds = [link.stages[1].tasks[0].id];
+    expect(checkpointError({ ...saved, finalCampaign: link })).toBe('INVALID_FINAL_CAMPAIGN');
+    expect(checkpointError({ ...saved, finalCampaign: { ...finalCampaign, source: 'demo' } })).toBe('INVALID_FINAL_CAMPAIGN');
+  });
+
+  it('rejects a gate whose derived badge ID would exceed the item limit', () => {
+    const outline = outlineFixture();
+    const stage = outline.stages.at(-1)!;
+    const previous = stage.gateTaskId;
+    stage.mainline.at(-1)!.id = stage.gateTaskId = 'g'.repeat(117);
+    for (const grid of outline.nineGrid) grid.taskIds = grid.taskIds.map(id => id === previous ? stage.gateTaskId : id);
     expect(validateCurriculumOutline(outline, { days: 28, dailyMinutes: 60 })).toBe(false);
   });
 
