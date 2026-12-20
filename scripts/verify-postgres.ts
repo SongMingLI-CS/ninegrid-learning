@@ -14,6 +14,7 @@ import sharp from 'sharp';
 import { createApp } from '../server/app';
 import { runMigrations } from '../server/db';
 import { verifyCompetingReviews, verifyReviewReceipts } from './verify-review-receipts';
+import { verifyTradeReceipts } from './verify-trade-receipts';
 import { learningStateSchema } from '../shared/schema';
 import { evidenceHash, persistEvaluation, taskEvidence } from '../server/archive';
 import { NUMPY_DEMO_CAMPAIGN } from '../src/lib/numpyDemo';
@@ -359,7 +360,14 @@ try {
   const imported = await a.post('/api/legacy-import').set('x-csrf-token', await csrf(a)).send({ archives: [legacy] }).expect(201);
   const repeated = await a.post('/api/legacy-import').set('x-csrf-token', await csrf(a)).send({ archives: [legacy] }).expect(200); assert.equal(repeated.body.duplicate, true);
   assert.deepEqual(repeated.body.seasonIds, imported.body.seasonIds); results.push('legacy import repeat is idempotent');
-  const counts = async (p: Pool) => (await p.query('SELECT (SELECT count(*) FROM users) AS users,(SELECT count(*) FROM seasons) AS seasons,(SELECT count(*) FROM reward_ledger) AS rewards,(SELECT count(*) FROM review_receipts) AS receipts,(SELECT count(*) FROM attachments) AS attachments')).rows[0];
+  await verifyTradeReceipts(pool, userA.id, async (session, method, path, body) => {
+    if (session === 'other') return b.get(path);
+    const agent = sessions[session];
+    if (method === 'GET') return agent.get(path);
+    return agent.post(path).set('x-csrf-token', await csrf(agent)).send(body);
+  });
+  results.push('concurrent purchases, openings, sales and cancellation races preserve a single owner-scoped outcome');
+  const counts = async (p: Pool) => (await p.query('SELECT (SELECT count(*) FROM users) AS users,(SELECT count(*) FROM seasons) AS seasons,(SELECT count(*) FROM reward_ledger) AS rewards,(SELECT count(*) FROM review_receipts) AS receipts,(SELECT count(*) FROM trade_cancellations) AS cancellations,(SELECT count(*) FROM economy_operations) AS trades,(SELECT count(*) FROM inventory_sales) AS sales,(SELECT count(*) FROM attachments) AS attachments')).rows[0];
   const before = await counts(pool);
   await new Promise<void>(done => testServer!.close(() => done())); testServer = undefined;
   await appPool.end();
