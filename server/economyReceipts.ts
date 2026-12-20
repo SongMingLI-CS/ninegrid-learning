@@ -28,6 +28,27 @@ export async function tradeConflict(client: PoolClient, owner: string | undefine
   return other.rows.length ? 'IDEMPOTENCY_KEY_REUSED' : null;
 }
 
+type SaleRow = {
+  operation_id: string;
+  items: unknown;
+  coins: unknown;
+  economy_version: string;
+  created_at: Date | string;
+};
+
+// PostgreSQL int8 is normally text. Convert only positive, exact sale amounts,
+// and publish the same fields on initial commit, recovery and inventory reads.
+export function publicSale(row: SaleRow) {
+  const raw = row.coins;
+  const coins = typeof raw === 'bigint' || (typeof raw === 'string' && /^[1-9][0-9]{0,15}$/.test(raw))
+    ? Number(raw) : raw;
+  if (typeof coins !== 'number' || !Number.isSafeInteger(coins) || coins <= 0) {
+    throw new RangeError('INVALID_SALE_AMOUNT');
+  }
+  return { operation_id: row.operation_id, items: row.items, coins,
+    economy_version: row.economy_version, created_at: row.created_at };
+}
+
 type Outcome = { status: 200 | 409; body: Record<string, unknown> };
 
 async function lookup(db: Pool | PoolClient, owner: string, operationId: string, kind: TradeKind): Promise<Outcome | null> {
@@ -41,7 +62,7 @@ async function lookup(db: Pool | PoolClient, owner: string, operationId: string,
   if ([box, sale, stop].filter(Boolean).length !== 1 || (sale ? 'sale' : (box ?? stop).kind) !== kind)
     return { status: 409, body: { error: 'IDEMPOTENCY_KEY_REUSED' } };
   if (stop) return { status: 200, body: { operationId, kind, status: 'cancelled', cancelledAt: stop.cancelled_at } };
-  return { status: 200, body: { operationId, kind, result: sale ?? box.result, economyVersion: sale?.economy_version ?? box.pool_version,
+  return { status: 200, body: { operationId, kind, result: sale ? publicSale(sale) : box.result, economyVersion: sale?.economy_version ?? box.pool_version,
     confirmedAt: sale?.created_at ?? box.created_at } };
 }
 

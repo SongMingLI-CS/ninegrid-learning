@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
+import { COLLECTION_CATALOG } from '../shared/catalog';
 import { BOXES, ECONOMY_VERSION, rarityBoxItem } from '../shared/economy';
 
 type Send = (session: 0 | 1 | 'other', method: 'POST' | 'GET', path: string, body?: Record<string, unknown>) =>
@@ -48,7 +49,9 @@ export async function verifyTradeReceipts(pool: Pool, owner: string, send: Send)
       assert.deepEqual(attempt.body[kind === 'open' ? 'opening' : kind], confirmed.body.result);
     }
     assert.equal((await send('other', 'GET', path)).status, 404);
-    assert.deepEqual((await cancel(operationId, kind)).body, confirmed.body);
+    const cancelled = await cancel(operationId, kind);
+    assert.equal(cancelled.status, 200);
+    assert.deepEqual(cancelled.body, confirmed.body);
     return confirmed.body.result;
   };
 
@@ -71,8 +74,17 @@ export async function verifyTradeReceipts(pool: Pool, owner: string, send: Send)
   const sale = { ...quote, items: [{ itemId, quantity: 1 }], operationId: randomUUID() };
   const afterOpen = await counts();
   const sold = await competing('sale', sale);
-  assert.ok(Number(sold.coins) > 0);
-  assert.deepEqual(await counts(), { ...afterOpen, balance: afterOpen.balance + Number(sold.coins), sales: afterOpen.sales + 1 });
+  const catalogItem = COLLECTION_CATALOG.find(item => item.id === itemId);
+  assert.ok(catalogItem);
+  assert.ok(Number.isSafeInteger(sold.coins) && sold.coins > 0);
+  assert.equal(sold.coins, catalogItem.sellPrice);
+  assert.deepEqual(Object.keys(sold).sort(), ['coins', 'created_at', 'economy_version', 'items', 'operation_id']);
+  const inventory = await send(1, 'GET', '/api/inventory');
+  assert.equal(inventory.status, 200);
+  const byOperation = (row: { operation_id?: string }) => row.operation_id === sale.operationId;
+  assert.deepEqual(inventory.body.sales.filter(byOperation), [sold]);
+  assert.deepEqual(inventory.body.transactions.filter(byOperation), [{ ...sold, kind: 'sale' }]);
+  assert.deepEqual(await counts(), { ...afterOpen, balance: afterOpen.balance + sold.coins, sales: afterOpen.sales + 1 });
   assert.equal((await send(1, 'POST', routes.purchase, { ...purchase, operationId: sale.operationId })).status, 409);
 
   const stopped = { ...purchase, operationId: randomUUID() };

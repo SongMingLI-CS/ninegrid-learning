@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import sharp from 'sharp';
 import { mountArchiveRoutes, persistEvaluation } from '../server/archive';
+import { publicSale } from '../server/economyReceipts';
 import { mountAttachmentRoutes } from '../server/attachments';
 import { mountGenerationDraftRoutes } from '../server/generationDrafts';
 import { COLLECTION_CATALOG, CATALOG_RARITY_COUNTS } from '../shared/catalog';
@@ -47,6 +48,10 @@ async function fixture() {
   await pool.query(`CREATE TABLE economy_operations (
     user_id uuid NOT NULL, operation_id uuid NOT NULL, kind text NOT NULL, request_hash text NOT NULL, result jsonb NOT NULL,
     pool_version text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(user_id,operation_id))`);
+  await pool.query(`CREATE TABLE challenge_runs (
+    id uuid PRIMARY KEY, user_id uuid NOT NULL, tier text, status text, entry_fee integer, reward_item jsonb,
+    reward_coins integer, draw_audit jsonb, pool_version text, started_at timestamptz, settled_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now())`);
   await pool.query('CREATE TABLE inventory_sales (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),user_id uuid NOT NULL,operation_id uuid NOT NULL,items jsonb NOT NULL,coins bigint NOT NULL CHECK(coins>0),request_hash text,economy_version text NOT NULL DEFAULT \'2026-10-v1\',created_at timestamptz NOT NULL DEFAULT now(),UNIQUE(user_id,operation_id))');
   await pool.query('CREATE TABLE task_evaluations (id uuid PRIMARY KEY, owner_user_id uuid NOT NULL, season_id uuid NOT NULL, task_id text NOT NULL, evidence_sha256 text NOT NULL, evaluation jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(owner_user_id,season_id,task_id,evidence_sha256))');
   await pool.query("CREATE TABLE legacy_imports (id uuid PRIMARY KEY, owner_user_id uuid NOT NULL, source_sha256 text NOT NULL, season_ids uuid[] NOT NULL DEFAULT '{}', imported_at timestamptz NOT NULL DEFAULT now(), UNIQUE(owner_user_id,source_sha256))");
@@ -137,6 +142,18 @@ describe('server-owned learning archives', () => {
     }
   });
 
+  it('publishes exact positive sale amounts and omits private columns', () => {
+    const row = { operation_id: randomUUID(), items: [], economy_version: 'v1', created_at: new Date(),
+      request_hash: 'private', user_id: randomUUID() };
+    const expected = { operation_id: row.operation_id, items: [], economy_version: 'v1', created_at: row.created_at };
+    for (const coins of [1, '1', 1n]) expect(publicSale({ ...row, coins })).toEqual({ ...expected, coins: 1 });
+    expect(publicSale({ ...row, coins: '9007199254740991' }).coins).toBe(Number.MAX_SAFE_INTEGER);
+    for (const coins of ['9007199254740992', 9007199254740993n, Number.MAX_SAFE_INTEGER + 1, 0, -1,
+      1.5, NaN, Infinity, '0', '01', '1e3', ' 3', '3.0', '', true, null, undefined]) {
+      expect(() => publicSale({ ...row, coins })).toThrow('INVALID_SALE_AMOUNT');
+    }
+  });
+
   it('settles account warehouse sales atomically, honors lock, and deduplicates operation IDs', async () => {
     const { app, pool, directory } = await fixture();
     const owner = '00000000-0000-4000-8000-000000000001';
@@ -154,11 +171,22 @@ describe('server-owned learning archives', () => {
     const sale = () => request(app).post('/api/inventory/sell').set('x-test-user', owner).send({ operationId: op, items: [{ itemId: item.id, quantity: 1 }] });
     const first = await sale().expect(200);
     expect(first.body.sale.coins).toBe(item.sellPrice);
+    expect(first.body.sale).toEqual({
+      operation_id: op, items: expect.any(Array), coins: item.sellPrice,
+      economy_version: expect.any(String), created_at: expect.any(String),
+    });
     const lookup = (user: string, kind: string) =>
       request(app).get('/api/operations/' + op + '?kind=' + kind).set('x-test-user', user);
     const receipt = await lookup(owner, 'sale').expect(200);
     expect(receipt.body).toMatchObject({ operationId: op, kind: 'sale', result: { operation_id: op, coins: item.sellPrice } });
     expect(receipt.body.result.request_hash).toBeUndefined();
+    expect(receipt.body.result).toEqual(first.body.sale);
+    const committed = await request(app).post('/api/operations/' + op + '/cancel')
+      .send({ expectedUserId: owner, kind: 'sale' }).expect(200);
+    expect(committed.body.result).toEqual(first.body.sale);
+    const inventory = (await request(app).get('/api/inventory').expect(200)).body;
+    expect(inventory.sales).toEqual([first.body.sale]);
+    expect(inventory.transactions).toEqual([{ ...first.body.sale, kind: 'sale' }]);
     expect(receipt.headers['cache-control']).toContain('no-store');
     await lookup(other, 'sale').expect(404);
     await lookup(owner, 'unknown').expect(400);
@@ -166,6 +194,7 @@ describe('server-owned learning archives', () => {
     await request(app).post('/api/shop/purchase').set('x-test-user', owner)
       .send({ operationId: op, boxId: 'small-safe', quantity: 1 }).expect(409);
     const repeated = await sale(); expect(repeated.status, repeated.text).toBe(200); expect(repeated.body.idempotent).toBe(true);
+    expect(repeated.body.sale).toEqual(first.body.sale);
     await request(app).post('/api/inventory/sell').set('x-test-user', owner).send({ operationId: '20000000-0000-4000-8000-000000000002', items: [{ itemId: item.id, quantity: 1 }] }).expect(409);
     const [held, wallet, sales, otherHeld] = await Promise.all([
       pool.query('SELECT quantity FROM inventory_items WHERE user_id=$1 AND item_id=$2', [owner, item.id]),

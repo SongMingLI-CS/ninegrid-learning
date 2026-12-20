@@ -1,7 +1,7 @@
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import type { Express, Request } from 'express';
 import type { Pool } from 'pg';
-import { mountEconomyReceipts, tradeMismatch, tradeConflict } from './economyReceipts';
+import { mountEconomyReceipts, publicSale, tradeMismatch, tradeConflict } from './economyReceipts';
 import { COLLECTION_CATALOG } from '../shared/catalog';
 import { BOXES, CHALLENGES, ECONOMY_VERSION, reviewRewardCoins, STAGE_COMPLETION_COINS, chainCompletionCoins, isStandardPoolEligible, learningCoinsForMinutes, poolExpectedRecovery, poolTotals, rarityBoxItem, validateEconomy, type BoxId, type ChallengeTier, type RewardPoolEntry } from '../shared/economy';
 import { evaluationSchema, newEvaluationSchema, learningStateSchema } from '../shared/schema';
@@ -333,7 +333,8 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
         pool.query(`SELECT c.season_id,c.final_task_id,c.definition,c.claimed_at,s.title FROM season_collectibles c JOIN seasons s ON s.id=c.season_id
           WHERE c.owner_user_id=$1 AND c.claimed_at IS NOT NULL ORDER BY c.claimed_at DESC LIMIT 100`, [ownerOf(req)]),
       ]);
-      res.json({ items: filtered, sales: sales.rows, transactions: [...sales.rows.map(row=>({...row,kind:'sale'})),...economy.rows,...challenge.rows.map(row=>({...row,kind:`challenge_${row.status}`})),...learning.rows,...seasonal.rows.map((row:any)=>({id:`season-exclusive-${row.season_id}`,kind:'season_exclusive',season_id:row.season_id,task_id:row.final_task_id,result:{item:row.definition},created_at:row.claimed_at}))].sort((a,b)=>new Date(b.created_at??b.started_at).getTime()-new Date(a.created_at??a.started_at).getTime()).slice(0,100) });
+      const history = sales.rows.map(publicSale);
+      res.json({ items: filtered, sales: history, transactions: [...history.map(row=>({...row,kind:'sale'})),...economy.rows,...challenge.rows.map(row=>({...row,kind:`challenge_${row.status}`})),...learning.rows,...seasonal.rows.map((row:any)=>({id:`season-exclusive-${row.season_id}`,kind:'season_exclusive',season_id:row.season_id,task_id:row.final_task_id,result:{item:row.definition},created_at:row.claimed_at}))].sort((a,b)=>new Date(b.created_at??b.started_at).getTime()-new Date(a.created_at??a.started_at).getTime()).slice(0,100) });
     } catch (error) { next(error); }
   });
 
@@ -383,13 +384,14 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
       }
       const already = await client.query('SELECT operation_id,items,coins,created_at,economy_version,request_hash FROM inventory_sales WHERE user_id=$1 AND operation_id=$2', [ownerOf(req), operationId]);
       if (already.rows[0]) {
-        const { request_hash: originalHash, ...sale } = already.rows[0];
+        const { request_hash: originalHash, items } = already.rows[0];
+        const sale = publicSale(already.rows[0]);
         const matches = originalHash ? originalHash === requestHash :
-          Array.isArray(sale.items) && sale.items.length === requested.length &&
+          Array.isArray(items) && items.length === requested.length &&
           requested.every((line: { itemId: string; quantity: number }) =>
-            sale.items.some((prior: { itemId: string; quantity: number }) =>
+            items.some((prior: { itemId: string; quantity: number }) =>
               prior.itemId === line.itemId && prior.quantity === line.quantity));
-        if (!matches || tradeMismatch(req.body, ownerOf(req), Number(sale.coins))) {
+        if (!matches || tradeMismatch(req.body, ownerOf(req), sale.coins)) {
           await client.query('ROLLBACK');
           res.status(409).json({ error: matches ? 'QUOTE_CHANGED' : 'IDEMPOTENCY_KEY_REUSED' });
           return;
@@ -422,7 +424,9 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
       if(!credited.rowCount){await client.query('ROLLBACK');res.status(409).json({error:'WALLET_LIMIT'});return;}
       const sale = await client.query(`INSERT INTO inventory_sales(user_id,operation_id,items,coins,request_hash,economy_version) VALUES($1,$2,$3,$4,$5,$6)
         RETURNING operation_id,items,coins,created_at,economy_version`, [ownerOf(req), operationId, JSON.stringify(items), total,requestHash,ECONOMY_VERSION]);
-      await client.query('COMMIT'); res.json({ sale: sale.rows[0], idempotent: false });
+      const confirmed = publicSale(sale.rows[0]);
+      if (confirmed.coins !== total) throw new RangeError('INVALID_SALE_AMOUNT');
+      await client.query('COMMIT'); res.json({ sale: confirmed, idempotent: false });
     } catch (error) { await client.query('ROLLBACK').catch(() => undefined); next(error); }
     finally { client.release(); }
   });
