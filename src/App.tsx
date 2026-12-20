@@ -712,7 +712,9 @@ function App() {
       try { clearPendingReview(pendingReview.userId, pendingReview.seasonId, pendingReview.operationId); }
       catch { setReviewWarning('未能清除本机记录，回答仍保留。'); return; }
     }
-    resetReview();
+    // Dropping an ordinary draft keeps its question. Only the stale-answer
+    // recovery path has no matching card and falls back to the next due item.
+    resetReview(activeReview);
   };
 
   useEffect(() => { const index = campaign.stages.findIndex(stage => stage.tasks.some(item => item.id === selectedTaskId)); if (index >= 0) setSelectedStage(index); }, [campaign.id, selectedTaskId]);
@@ -1819,6 +1821,27 @@ function ReviewScreen({ state, cards, card, busy, frozen, notice, storageMessage
   rating: number; onRating: (n: number) => void; answer: string; onAnswer: (value: string) => void;
   revealed: boolean; onReveal: () => void; hintUsed: boolean; onHintUsed: () => void; onComplete: (card: ReviewCard) => void;
 }) {
+  // Only move focus for the review action the learner requested. A draft restore
+  // or a background refresh must not move the reading position.
+  const prompt = useRef<HTMLHeadingElement>(null);
+  const clues = useRef<HTMLElement>(null);
+  const response = useRef<HTMLTextAreaElement>(null);
+  const focusRequest = useRef<{ step: 'reveal' | 'discard' | 'submit'; from: HTMLButtonElement } | null>(null);
+  useEffect(() => {
+    const request = focusRequest.current;
+    if (!request || busy) return;
+    focusRequest.current = null;
+    if (document.activeElement !== document.body && document.activeElement !== request.from) return;
+    if (request.step === 'discard' && answer) return;
+    const target = request.step === 'reveal' ? clues.current
+      : request.step === 'discard' ? response.current
+      : revealed ? request.from : prompt.current;
+    if (!target?.isConnected) return;
+    target.focus({ preventScroll: true });
+    if (target === response.current || target === request.from) target.scrollIntoView?.({ block: 'center' });
+    else target.parentElement?.scrollIntoView?.({ block: 'start' });
+  }, [busy, answer, revealed, card?.taskId]);
+
   if (!card && answer) return <section className="utility-screen review-screen review-recovery">
     {notice && <p role="status">{notice}</p>}
     {storageMessage && <p className="review-storage">{storageMessage}</p>}
@@ -1827,10 +1850,19 @@ function ReviewScreen({ state, cards, card, busy, frozen, notice, storageMessage
     <button type="button" onClick={onReset} disabled={busy}>放弃旧回答并重新选题</button>
   </section>;
   const task = card && state.campaign.stages.flatMap(stage=>stage.tasks).find(item=>item.id===card.taskId);
-  return <section className="utility-screen review-screen"><div className="utility-hero"><h2>闭卷复习</h2><p>写下你记得的内容，核对后再为自己评分。系统会保存回答、提示使用情况和自评，并安排下一次复习。</p></div>{notice && <p role="status">{notice}</p>}<div className="review-workspace">{task&&card?<><div className="review-focus-card"><span className="detail-tag"><Radio size={13}/> 第 {card.history.length + 1} 次回访</span><h3>{task.recallQuestion}</h3><p>{task.curiosity}</p><label className="review-answer-label">闭卷回忆答案<small>至少 8 个字符</small><textarea aria-label="闭卷回忆答案" readOnly={revealed || busy} maxLength={10000} value={answer} onChange={event=>onAnswer(event.target.value)} placeholder="不用写得完美；先写你真正记得的概念、步骤或判断……"/></label>
+  return <section className="utility-screen review-screen"><div className="utility-hero"><h2>闭卷复习</h2><p>写下你记得的内容，核对后再为自己评分。系统会保存回答、提示使用情况和自评，并安排下一次复习。</p></div>{notice && <p role="status">{notice}</p>}<div className="review-workspace">{task&&card?<><div className="review-focus-card"><span className="detail-tag"><Radio size={13}/> 第 {card.history.length + 1} 次回访</span><h3 ref={prompt} tabIndex={-1}>{task.recallQuestion}</h3><p>{task.curiosity}</p><label className="review-answer-label">闭卷回忆答案<small>至少 8 个字符</small><textarea ref={response} aria-label="闭卷回忆答案" readOnly={revealed || busy} maxLength={10000} value={answer} onChange={event=>onAnswer(event.target.value)} placeholder="不用写得完美；先写你真正记得的概念、步骤或判断……"/></label>
       {storageMessage && <p className="review-storage" role="status">{storageMessage}</p>}
-      {!frozen && answer && <button type="button" className="text-button review-discard" onClick={onReset} disabled={busy}>放弃未提交的回答</button>}
-      {!revealed?<button className="review-cta review-submit" onClick={onReveal} disabled={busy||answer.trim().length<8}><Check size={15}/>锁定答案并核对</button>:<div className="review-reveal"><strong>核对线索</strong><p>通过标准：{task.acceptance}</p><p>上次提交的成果：{state.progress[task.id]?.evidence||'暂无旧成果'}</p><details className="recall-hint" onToggle={event=>{if((event.currentTarget as HTMLDetailsElement).open)onHintUsed();}}><summary>查看温和提示{hintUsed?' · 已使用':''}</summary><p>{task.hint}</p></details></div>}<div className="rating-heading">对照后，这次回忆质量如何？<small>这是复习间隔的输入，不是掌握度分数。</small></div><div className="rating-options">{[{value:1,label:'完全没想起',symbol:'1'},{value:2,label:'有点模糊',symbol:'2'},{value:3,label:'想起主要思路',symbol:'3'},{value:4,label:'完整讲清楚',symbol:'4'}].map(option=><button key={option.value} aria-pressed={rating===option.value} className={`rating-option ${rating===option.value?'rating-selected':''}`} disabled={busy || frozen} onClick={()=>onRating(option.value)}><span>{option.symbol}</span>{option.label}</button>)}</div><button className="review-cta review-submit" onClick={()=>onComplete(card)} disabled={busy||!revealed||answer.trim().length<8}><Check size={15}/>保存回答并安排下次复习</button></div><aside className="review-queue"><span className="micro-label">复习安排</span><h3>{cards.length} 张复习卡</h3>{cards.map((item,index)=><div className={`queue-item ${item.taskId===card.taskId?'queue-current':''}`} key={item.taskId}><span>{String(index+1).padStart(2,'0')}</span><span><strong>{state.campaign.stages.flatMap(stage=>stage.tasks).find(value=>value.id===item.taskId)?.title}</strong><small>预计 {new Date(item.dueAt).toLocaleDateString('zh-CN',{month:'short',day:'numeric'})} 回访 · {item.history.length} 次记录</small></span></div>)}</aside></>:<div className="review-clear"><span className="review-clear-icon"><ShieldCheck size={24}/></span><h3>此刻没有待复习的信号。</h3><p>完成任意行动后会安排间隔回访；空档期可以休息，不必为了维持连续记录而硬学。</p><div className="rest-banner"><Headphones size={16}/>留白是复习节奏的一部分。回来时，档案还在。</div></div>}</div></section>;
+      {!frozen && answer && <button type="button" className="text-button review-discard" onClick={event => {
+        focusRequest.current = { step: 'discard', from: event.currentTarget };
+        onReset();
+      }} disabled={busy}>放弃未提交的回答</button>}
+      {!revealed?<button className="review-cta review-submit" onClick={event => {
+        focusRequest.current = { step: 'reveal', from: event.currentTarget };
+        onReveal();
+      }} disabled={busy||answer.trim().length<8}><Check size={15}/>锁定答案并核对</button>:<div className="review-reveal"><strong ref={clues} tabIndex={-1}>核对线索</strong><p>通过标准：{task.acceptance}</p><p>上次提交的成果：{state.progress[task.id]?.evidence||'暂无旧成果'}</p><details className="recall-hint" onToggle={event=>{if((event.currentTarget as HTMLDetailsElement).open)onHintUsed();}}><summary>查看温和提示{hintUsed?' · 已使用':''}</summary><p>{task.hint}</p></details></div>}<div className="rating-heading">对照后，这次回忆质量如何？<small>这是复习间隔的输入，不是掌握度分数。</small></div><div className="rating-options">{[{value:1,label:'完全没想起',symbol:'1'},{value:2,label:'有点模糊',symbol:'2'},{value:3,label:'想起主要思路',symbol:'3'},{value:4,label:'完整讲清楚',symbol:'4'}].map(option=><button key={option.value} aria-pressed={rating===option.value} className={`rating-option ${rating===option.value?'rating-selected':''}`} disabled={busy || frozen} onClick={()=>onRating(option.value)}><span>{option.symbol}</span>{option.label}</button>)}</div><button className="review-cta review-submit" onClick={event => {
+        focusRequest.current = { step: 'submit', from: event.currentTarget };
+        onComplete(card);
+      }} disabled={busy||!revealed||answer.trim().length<8}><Check size={15}/>保存回答并安排下次复习</button></div><aside className="review-queue"><span className="micro-label">复习安排</span><h3>{cards.length} 张复习卡</h3>{cards.map((item,index)=><div className={`queue-item ${item.taskId===card.taskId?'queue-current':''}`} key={item.taskId}><span>{String(index+1).padStart(2,'0')}</span><span><strong>{state.campaign.stages.flatMap(stage=>stage.tasks).find(value=>value.id===item.taskId)?.title}</strong><small>预计 {new Date(item.dueAt).toLocaleDateString('zh-CN',{month:'short',day:'numeric'})} 回访 · {item.history.length} 次记录</small></span></div>)}</aside></>:<div className="review-clear"><span className="review-clear-icon"><ShieldCheck size={24}/></span><h3 ref={prompt} tabIndex={-1}>此刻没有待复习的信号。</h3><p>完成任意行动后会安排间隔回访；空档期可以休息，不必为了维持连续记录而硬学。</p><div className="rest-banner"><Headphones size={16}/>留白是复习节奏的一部分。回来时，档案还在。</div></div>}</div></section>;
 }
 
 export default App;

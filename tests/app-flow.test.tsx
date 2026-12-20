@@ -19,7 +19,11 @@ function openFirstNumpyTask() {
 }
 
 describe('NumPy learning flow in the interface', () => {
-  beforeEach(() => { window.localStorage.clear(); stubOfflineApi(); });
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    stubOfflineApi();
+  });
   afterEach(() => { cleanup(); setStorageScope(); vi.unstubAllGlobals(); });
 
   it('keeps guest rewards local and routes to a usable archive', async () => {
@@ -231,6 +235,61 @@ describe('NumPy learning flow in the interface', () => {
       expect(saved.reviews.find((card: { taskId: string }) => card.taskId === second.id).history).toHaveLength(1);
       expect(saved.reviews.find((card: { taskId: string }) => card.taskId === first.id).history).toHaveLength(0);
     });
+  });
+
+  it('moves focus through review clues, discard, the next prompt and completion', async () => {
+    vi.stubGlobal('scrollTo', vi.fn());
+    let state = createInitialState();
+    state.campaign = NUMPY_DEMO_CAMPAIGN;
+    state.progress = createProgressForCampaign(state.campaign);
+    const [first, second] = state.campaign.stages[0].tasks;
+    for (const task of [first, second]) {
+      state.progress[task.id] = {
+        completedObjectives: task.objectives.map(item => item.id),
+        evidence: '用矩形数组预测每一维的长度，再用实际输出核对。', status: 'active',
+      };
+      state = completeTask(state, task.id, 'self', new Date('2020-01-01T00:00:00.000Z'));
+    }
+    // The learner explicitly picks a card other than the first due item.
+    // Clearing only its draft must not switch to the default question.
+    state.reviews[0].dueAt = '2020-01-05T00:00:00.000Z';
+    state.reviews[1].dueAt = '2020-01-04T00:00:00.000Z';
+    window.localStorage.setItem('ninegrid.learning.v1', exportState(state));
+    render(<App/>);
+    const nav = await screen.findByRole('navigation', { name: '主导航' });
+    fireEvent.click(within(nav).getByRole('button', { name: '今日节目表' }));
+    fireEvent.click(await screen.findByRole('button', { name: `开始复习${first.title}` }));
+    function activate(name: string) {
+      const button = screen.getByRole('button', { name });
+      button.focus();
+      fireEvent.click(button);
+    }
+    function lockAnswer(value: string) {
+      fireEvent.change(screen.getByRole('textbox', { name: '闭卷回忆答案' }), {
+        target: { value },
+      });
+      activate('锁定答案并核对');
+      expect(document.activeElement).toBe(screen.getByText('核对线索'));
+    }
+
+    const answer = '用每个维度上的长度表示形状，并用求和后剩余的轴检查结果。';
+    const otherAnswer = '创建二维数组时，逐行核对各行元素个数是否一致。';
+    lockAnswer('一份准备放弃的草稿。');
+    activate('放弃未提交的回答');
+    const textbox = screen.getByRole('textbox', { name: '闭卷回忆答案' });
+    expect(document.activeElement).toBe(textbox);
+    expect((textbox as HTMLTextAreaElement).value).toBe('');
+    expect(screen.getByRole('heading', { name: first.recallQuestion })).toBeTruthy();
+    lockAnswer(answer);
+    activate('保存回答并安排下次复习');
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: second.recallQuestion })));
+    lockAnswer(otherAnswer);
+    activate('保存回答并安排下次复习');
+    const done = await screen.findByRole('heading', { name: '此刻没有待复习的信号。' });
+    expect(document.activeElement).toBe(done);
+    const saved = JSON.parse(window.localStorage.getItem('ninegrid.learning.v1') ?? '{}');
+    expect(saved.reviews.map((card: { history: { answer: string }[] }) =>
+      card.history.map(entry => entry.answer))).toEqual([[answer], [otherAnswer]]);
   });
 
   it('keeps the question chosen in Today while rating or clearing text before submission', async () => {
