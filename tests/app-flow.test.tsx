@@ -281,6 +281,24 @@ describe('NumPy learning flow in the interface', () => {
     return { calls, draft };
   }
 
+  it('uses the same confirmed storage status in the account header, list and task detail', async () => {
+    previewFixture();
+    render(<App/>);
+    await screen.findByRole('button', { name: '恢复生成草稿' });
+    for (const selector of ['.connection-pill', '.board-footer', '.detail-bottom']) {
+      expect(document.querySelector(selector)?.textContent).toContain('服务器已同步');
+    }
+    expect(screen.queryByText('只保存在此设备')).toBeNull();
+    expect(screen.queryByText('本机自动保存')).toBeNull();
+  });
+
+  it('keeps local-only storage wording in guest mode', async () => {
+    render(<App/>);
+    expect(await screen.findByText('只保存在此设备')).toBeTruthy();
+    expect(screen.getByText('本机自动保存')).toBeTruthy();
+    expect(screen.queryByText('服务器已同步')).toBeNull();
+  });
+
   it('creates the previewed example without activating an unrelated restored draft', async () => {
     const { calls } = previewFixture();
     render(<App/>);

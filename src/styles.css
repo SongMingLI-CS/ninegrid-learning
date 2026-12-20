@@ -202,6 +202,46 @@
   .mission-list-controls .text-button { font-size: 12px; }
 }
 @media (max-width: 560px) {
-  .banner-progress .banner-edit { font-size: 11px; }
+  .season-banner {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    padding: 14px;
+  }
+  .banner-content h1, .banner-content > p {
+    max-width: none;
+    overflow-wrap: anywhere;
+  }
+  .banner-content h1 { font-size: clamp(21px, 6vw, 26px); }
+  .banner-content > p { font-size: 12px; }
+  .banner-meta { font-size: 11px; }
+  .banner-progress {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 5px 10px;
+    width: 100%;
+    padding: 10px 0 0;
+    border: 0;
+    border-top: 1px solid var(--line);
+  }
+  .banner-progress .progress-overline { font-size: 11px; }
+  .banner-progress .progress-amount { justify-self: end; font-size: 19px; margin: 0; }
+  .banner-progress .progress-track,
+  .banner-progress .progress-caption { grid-column: 1 / -1; margin: 0; width: 100%; }
+  .banner-progress .progress-caption { font-size: 11px; }
+  .banner-progress .banner-edit {
+    font-size: 12px;
+    line-height: 1.45;
+    padding: 6px 8px;
+    border: 1px solid #37524e;
+    border-radius: 4px;
+    background: #172a29;
+    flex-wrap: nowrap;
+    max-width: 100%;
+  }
+  .banner-progress .banner-edit span { min-width: 0; }
+  .banner-progress .banner-edit svg:last-child { display: none; }
+  .banner-progress .banner-edit:only-of-type { grid-column: 1 / -1; justify-content: center; }
   .section-switcher .section-controls { flex-wrap: wrap; }
 }

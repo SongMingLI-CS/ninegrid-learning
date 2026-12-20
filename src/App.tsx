@@ -1441,6 +1441,16 @@ function App() {
     </main>;
   }
 
+  // These surfaces can be visible together. A server archive must never be
+  // described as a local-only save, even when the compact header is hidden.
+  const archiveStatus = {
+    saved: resumeError || saveError ? '进度待核对' : '服务器已同步',
+    saving: '同步中…',
+    conflict: '版本冲突',
+    error: '尚未同步',
+    loading: '载入中…',
+  }[syncStatus];
+  const archiveConfirmed = syncStatus === 'saved' && !resumeError && !saveError;
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -1450,7 +1460,7 @@ function App() {
           {accountUser && <button className="text-button account-identity" onClick={() => void logout()} title="退出登录" aria-label="退出登录">{accountUser.email} · 退出</button>}
           {accountUser && serverSeasons.length > 0 && <select aria-label="切换服务器学习赛季" className="campaign-switch" value={serverArchive.current?.id ?? ''} onChange={event => void switchServerSeason(event.target.value)}>{serverSeasons.map(season => <option key={season.id} value={season.id}>{season.title}</option>)}</select>}
           {state.history?.length ? <select aria-label="切换学习目标" className="campaign-switch" value={campaign.id} onChange={event => switchToCampaign(event.target.value)}><option value={campaign.id}>{campaign.title}</option>{state.history.map(item=><option key={item.campaign.id} value={item.campaign.id}>{item.campaign.title}</option>)}</select> : null}
-          <div className="connection-pill"><span className={`connection-dot ${connection.configured || apiKey ? 'online' : ''}`} />{accountUser ? syncStatus === 'saved' ? resumeError ? '进度待核对' : '服务器已同步' : syncStatus === 'saving' ? '同步中…' : syncStatus === 'conflict' ? '版本冲突' : syncStatus === 'error' ? '尚未同步' : '载入中…' : connection.configured || apiKey ? 'AI 已就绪' : '本地训练'}<ChevronDown size={13} /></div>
+          <div className="connection-pill"><span className={`connection-dot ${(accountUser ? archiveConfirmed : connection.configured || apiKey) ? 'online' : ''}`} />{accountUser ? archiveStatus : connection.configured || apiKey ? 'AI 已就绪' : '本地训练'}<ChevronDown size={13} /></div>
           <button className="icon-button settings-trigger" aria-label="连接设置" onClick={() => setSettingsOpen(true)}><Settings2 size={17} /></button>
           <span className="avatar" aria-label={`${stats.xp} 点经验`}>NG</span>
         </div>
@@ -1495,8 +1505,8 @@ function App() {
             <span className="progress-overline">总行动进度</span><div className="progress-amount">{String(doneMissions).padStart(2, '0')}<span> / {String(allTasks.length).padStart(2, '0')}</span></div>
             <div className="progress-track"><i style={{ width: `${allTasks.length ? Math.round(doneMissions / allTasks.length * 100) : 0}%` }}/></div>
             <span className="progress-caption">任务完成 {allTasks.length ? Math.round(doneMissions / allTasks.length * 100) : 0}% · 能力成果已验证 {stats.slots}/9</span>
-            <button className="banner-edit" onClick={openGoal}><Plus size={14}/>部署新行动线 <ArrowUpRight size={13}/></button>
-            {nextMission && <button className="banner-edit" onClick={() => void beginTask(nextMission)}><Play size={13}/>继续上次任务 · {nextMission.title}<ArrowRight size={13}/></button>}
+            <button className="banner-edit" onClick={openGoal}><Plus size={14}/><span>部署新行动线</span><ArrowUpRight size={13}/></button>
+            {nextMission && <button className="banner-edit" onClick={() => void beginTask(nextMission)}><Play size={13}/><span>继续上次任务 · {nextMission.title}</span><ArrowRight size={13}/></button>}
           </div>
           <div className="banner-index">NG—01</div>
         </section>
@@ -1548,7 +1558,7 @@ function App() {
                 </button>;
               })}
             </div>
-            <div className="sidebar-lower"><div className="service-row"><span className="service-dot"/>{accountUser ? '服务器档案' : '本机存档'} <small>{saveError ? '需检查/未同步' : '已保存'}</small></div><div className="profile-mini"><span className="avatar profile-avatar">NG</span><span><strong>行动员</strong><small>战绩等级 · Lv. {Math.floor(stats.xp / 1000) + 1}</small></span><span className="profile-xp"><Zap size={13}/>{stats.xp.toLocaleString()}</span></div></div>
+            <div className="sidebar-lower"><div className="service-row"><span className="service-dot"/>{accountUser ? '服务器档案' : '本机存档'} <small>{accountUser ? archiveStatus : saveError ? '需检查/未同步' : '已保存'}</small></div><div className="profile-mini"><span className="avatar profile-avatar">NG</span><span><strong>行动员</strong><small>战绩等级 · Lv. {Math.floor(stats.xp / 1000) + 1}</small></span><span className="profile-xp"><Zap size={13}/>{stats.xp.toLocaleString()}</span></div></div>
           </aside>
 
           <section className="mission-board" aria-label="阶段任务列表">
@@ -1570,7 +1580,7 @@ function App() {
               })}
               <button className="plan-add-row" onClick={openGoal}><span><Plus size={14}/></span><span>制定新的行动计划<small>告诉 AI 你下一项想精通什么</small></span><ArrowRight size={15}/></button>
             </div>
-            <div className="board-footer"><span><span className="service-dot"/>只保存在此设备</span><button onClick={openGoal}>调整学习目标 <ArrowUpRight size={13}/></button></div>
+            <div className="board-footer"><span><span className="service-dot"/>{accountUser ? archiveStatus : saveError ? '本机保存失败' : '只保存在此设备'}</span><button onClick={openGoal}>调整学习目标 <ArrowUpRight size={13}/></button></div>
           </section>
 
           <section className="mission-detail" aria-label="行动详情">
@@ -1594,7 +1604,7 @@ function App() {
 
             {taskProgress?.status !== 'completed' && <div className="assessment-actions"><button className="review-button" onClick={selfEvaluate} disabled={busy !== null || !taskProgress?.evidence.trim()}><ShieldCheck size={14}/>仅记录自评，不给掌握分</button><button className="ai-assessment-button" onClick={evaluateWithAI} disabled={busy !== null || !taskProgress?.evidence.trim()}>{busy === 'evaluate' ? <><span className="spinner"/> 正在核验…</> : <><Sparkles size={14}/>请 AI 核验</>}</button><button className={'extract-button ' + (taskProgress?.selfChecked || taskProgress?.evaluationSource === 'ai' && taskProgress?.evaluation?.passed ? 'extract-ready' : '')} onClick={() => void settleTask()} disabled={busy !== null}><span><ArrowUpRight size={17}/></span>结算任务 · +{getTaskReward(task).xp} XP</button></div>}
             {taskProgress?.status === 'completed' && <div className="completed-banner"><CircleCheck size={16}/><span>成果已归档 <small>{taskProgress.verification === 'ai' ? 'DeepSeek 核验' : '自行完成（未视为 AI 掌握）'}</small></span><span>+{getTaskReward(task).xp} XP</span></div>}
-            <div className="detail-bottom"><span><span className="service-dot"/>{saveError ? '本机自动保存失败' : '本机自动保存'}</span><span><ShieldCheck size={13}/>浏览器本地存储；未启用加密</span></div>
+            <div className="detail-bottom"><span><span className="service-dot"/>{accountUser ? archiveStatus : saveError ? '本机自动保存失败' : '本机自动保存'}</span><span><ShieldCheck size={13}/>{accountUser ? '草稿可能保留在此设备' : '浏览器本地存储，未启用加密'}</span></div>
           </section>
 
           <aside className="rewards-panel"><div className="vault-header"><div><span className="micro-label">PERSONAL ARMORY</span><h3>九格能力成果</h3></div><span className="vault-level"><span className="vault-level-dot"/>{stats.slots} / 9 验证</span></div><div className="vault-summary"><span>赛季交付物</span><strong>{campaign.ultimateReward}</strong><div className="vault-summary-track"><i style={{ width: `${stats.slots / 9 * 100}%` }}/></div><small>按能力验收逐格解锁，不按完成任务比例点亮</small></div>
