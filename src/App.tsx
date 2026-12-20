@@ -1,3 +1,4 @@
+import { checkActive, operationId as createOperationId, requestSignal } from './lib/browserSupport';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, Aperture, ArrowDown, ArrowRight, ArrowUpRight, Award, BookOpen, Check,
@@ -66,7 +67,7 @@ function restoreGenerationDraft(saved: SavedGenerationDraft): GenerationDraft {
 const defaultGoal = NUMPY_DEMO_CAMPAIGN.goal;
 
 function createSeasonState(campaign: Campaign): LearningState {
-  const independentCampaign = { ...campaign, id: `${campaign.id.slice(0, 90)}-${crypto.randomUUID()}` };
+  const independentCampaign = { ...campaign, id: `${campaign.id.slice(0, 90)}-${createOperationId()}` };
   return { version: 2, campaign: independentCampaign, progress: createProgressForCampaign(independentCampaign), reviews: [], notes: {}, wallet: { currency: 'learning-coin', balance: 0 }, inventory: {}, rewardLedger: [], gridOutcomes: {} };
 }
 function localArchiveCandidates(state: LearningState): LearningState[] {
@@ -250,8 +251,7 @@ function App() {
     if (snapshot.campaign.id !== currentState.current.campaign.id) throw new DOMException('赛季已切换', 'AbortError');
     setSyncStatus('saving');
     try {
-      const timeout = AbortSignal.timeout(20000);
-      const signal = archiveRequest.current ? AbortSignal.any([archiveRequest.current.signal, timeout]) : timeout;
+      const signal = requestSignal(20000, archiveRequest.current?.signal);
       const response = await apiFetch(`/api/seasons/${archive.id}`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ revision: archive.revision, state: snapshot }), signal,
@@ -332,8 +332,7 @@ function App() {
     const request = ++assetSequence.current;
     const current = () => !signal?.aborted && currentAccountId.current === user && request === assetSequence.current;
     try {
-      const timeout = AbortSignal.timeout(12000);
-      const options = { signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
+      const options = { signal: requestSignal(12000, signal) };
       const [walletResponse, inventoryResponse] = await Promise.all([
         apiFetch('/api/wallet', options), apiFetch('/api/inventory', options),
       ]);
@@ -371,7 +370,7 @@ function App() {
   }, [state, allowOverwrite, loaded.warning, authLoaded, connection.accounts, accountUser, scopedUserId]);
   useEffect(() => {
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+    const signal = requestSignal(12000, controller.signal);
     const detect = async () => {
       try {
         const status = await detectService(signal);
@@ -383,7 +382,7 @@ function App() {
           if (payload?.user !== null && !isAccountUser(payload?.user)) throw new Error('会话响应无法核对');
           user = payload.user;
         }
-        signal.throwIfAborted();
+        checkActive(signal);
         setConnection(status);
         setAccountUser(user);
         setAuthLoaded(true);
@@ -405,7 +404,7 @@ function App() {
     setStorageScope(accountUser.id);
     const restore = async () => {
       try {
-        const response = await apiFetch('/api/seasons', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]), cache: 'no-store' });
+        const response = await apiFetch('/api/seasons', { signal: requestSignal(15000, controller.signal), cache: 'no-store' });
         if (!response.ok) throw new Error('服务器档案读取失败');
         const payload = await response.json() as { seasons?: Array<{ id: string; revision: number; title: string; state: LearningState; createdAt?:string; updatedAt?:string; lifecycleStatus?:'active'|'paused'|'archived' }>; currentSeasonId?:string|null; selectionRevision?:number };
         if (controller.signal.aborted) return;
@@ -433,7 +432,7 @@ function App() {
         setServerSeasons(payload.seasons?.length ? payload.seasons : [season]);
         setCurrentSeasonId(season.id); seasonSelectionRevisionRef.current=payload.selectionRevision??0; setSeasonSelectionRevision(seasonSelectionRevisionRef.current);
         try {
-          const draftResponse = await apiFetch('/api/generation-drafts', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]) });
+          const draftResponse = await apiFetch('/api/generation-drafts', { signal: requestSignal(8000, controller.signal) });
           if (draftResponse.ok) {
             const draftPayload = await draftResponse.json() as { drafts: SavedGenerationDraft[] };
             if (!controller.signal.aborted) setSavedGenerationDrafts(draftPayload.drafts.filter(draft => draft.status !== 'activated'));
@@ -539,7 +538,7 @@ function App() {
       try {
         if (!current() || hasDraft()) return;
         const response = await apiFetch('/api/seasons/' + origin.id + '?knownRevision=' + revision, {
-          cache: 'no-store', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
+          cache: 'no-store', signal: requestSignal(12000, controller.signal),
         });
         if (!current()) return;
         if (response.status === 204) { setResumeError(false); return; }
@@ -680,7 +679,7 @@ function App() {
     const checkReceipt = async () => {
       try {
         const response = await apiFetch(`/api/seasons/${seasonId}/reviews/receipts/${operationId}`,
-          { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]), cache: 'no-store' });
+          { signal: requestSignal(10000, controller.signal), cache: 'no-store' });
         if (!current()) return;
         if (response.status === 404) {
           const original = reviewOrigin.confirmed.reviews.find(item => item.taskId === intent.taskId);
@@ -825,7 +824,7 @@ function App() {
     }
     try {
       const observed = readPendingDraft(accountUser.id, archive.id);
-      const response = await apiFetch(`/api/seasons/${archive.id}`, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
+      const response = await apiFetch(`/api/seasons/${archive.id}`, { cache: 'no-store', signal: requestSignal(15000) });
       if (!response.ok) throw new Error('读取服务器版本失败');
       const season = (await response.json() as { season: { id: string; revision: number; state: LearningState; lifecycleStatus?: 'active'|'paused'|'archived' } }).season;
       if (serverArchive.current !== archive || currentAccountId.current !== archive.userId) return;
@@ -1148,7 +1147,7 @@ function App() {
           const response = await apiFetch(`/api/seasons/${archive.id}/settle`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ revision: archive.revision, taskId: targetId, verification }),
-            signal: AbortSignal.timeout(20000),
+            signal: requestSignal(20000),
           });
           const payload = await response.json();
           if (serverArchive.current !== archive) throw new DOMException('赛季已切换', 'AbortError');
@@ -1228,7 +1227,7 @@ function App() {
       let note = '';
       if (accountUser) {
         if (!origin || origin.userId !== accountUser.id || origin.id !== currentSeasonId) return;
-        const record = pendingReview ?? { userId: accountUser.id, seasonId: origin.id, intent, operationId: crypto.randomUUID() };
+        const record = pendingReview ?? { userId: accountUser.id, seasonId: origin.id, intent, operationId: createOperationId() };
         if (record.userId !== accountUser.id || record.seasonId !== origin.id || JSON.stringify(record.intent) !== JSON.stringify(intent))
           throw new Error('本机记录与当前题目不一致，请重新载入原答案。');
         try { savePendingReview(record); }
@@ -1247,7 +1246,7 @@ function App() {
           const response = await apiFetch(`/api/seasons/${archive.id}/reviews/settle`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ ...record.intent, revision: archive.revision, operationId }),
-            signal: AbortSignal.timeout(20000),
+            signal: requestSignal(20000),
           });
           const payload = await response.json();
           if (serverArchive.current !== archive) throw new DOMException('赛季已切换', 'AbortError');

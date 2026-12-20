@@ -1,3 +1,5 @@
+import { checkActive } from './browserSupport';
+
 type ServiceStatus = { accounts: boolean; configured: boolean; model: string };
 let accountMode: boolean | undefined;
 
@@ -7,7 +9,7 @@ export async function detectService(signal?: AbortSignal): Promise<ServiceStatus
   if (!response.ok) throw new Error('服务状态暂不可用');
   const status = await response.json();
   if (typeof status?.accounts !== 'boolean') throw new Error('未能确认服务模式');
-  signal?.throwIfAborted();
+  checkActive(signal);
   accountMode = status.accounts;
   return { accounts: status.accounts, configured: status.configured === true,
     model: typeof status.model === 'string' ? status.model : 'deepseek-flash' };

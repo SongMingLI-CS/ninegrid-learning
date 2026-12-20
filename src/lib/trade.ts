@@ -1,3 +1,4 @@
+import { operationId, requestSignal } from './browserSupport';
 import { z } from 'zod';
 import { BOXES, ECONOMY_VERSION } from '../../shared/economy';
 import { apiFetch } from './api';
@@ -23,7 +24,7 @@ export function tradeKey(userId: string) {
 }
 
 export function newTrade(userId: string, quote: TradeQuote): PendingTrade {
-  return record.parse({ ...quote, operationId: crypto.randomUUID(), expectedUserId: userId, economyVersion: ECONOMY_VERSION });
+  return record.parse({ ...quote, operationId: operationId(), expectedUserId: userId, economyVersion: ECONOMY_VERSION });
 }
 
 export function readTrade(userId: string): PendingTrade | null {
@@ -126,7 +127,7 @@ export async function sendTrade(op: PendingTrade): Promise<TradeResult> {
     throw new Error('报价已过期，请先核对原交易');
   const response = await apiFetch(routes[op.kind], {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(op),
-    signal: AbortSignal.timeout(20000),
+    signal: requestSignal(20000),
   });
   const body = await response.json();
   if (!response.ok) {
@@ -156,7 +157,7 @@ function verifiedOutcome(op: PendingTrade, value: unknown): Outcome {
 export async function cancelTrade(op: PendingTrade): Promise<Outcome> {
   requireCurrent(op);
   const response = await apiFetch('/api/operations/' + op.operationId + '/cancel', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(20000),
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: requestSignal(20000),
     body: JSON.stringify({ expectedUserId: op.expectedUserId, kind: op.kind }),
   });
   if (!response.ok) throw new Error('无法确认取消结果');
@@ -164,9 +165,8 @@ export async function cancelTrade(op: PendingTrade): Promise<Outcome> {
 }
 
 export async function checkTrade(op: PendingTrade, signal?: AbortSignal): Promise<Outcome | null> {
-  const timeout = AbortSignal.timeout(12000);
   const response = await apiFetch('/api/operations/' + op.operationId + '?kind=' + op.kind, {
-    cache: 'no-store', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    cache: 'no-store', signal: requestSignal(12000, signal),
   });
   const body = await response.json();
   if (response.status === 404 && body?.error === 'OPERATION_NOT_FOUND') return null;
