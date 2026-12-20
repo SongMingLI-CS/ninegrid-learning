@@ -1,13 +1,15 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useRef, useMemo, useState } from 'react';
 import { ArrowLeft, ArrowDownWideNarrow, ArrowUpDown, Check, ChevronLeft, ChevronRight, LockKeyhole, Search, ShieldCheck, Sparkles, Tag, UnlockKeyhole, X } from 'lucide-react';
 import { COLLECTION_CATALOG, CATALOG_RARITY_COUNTS, GENERATED_CATALOG_IMAGE_IDS, type CollectionItem, type CollectionRarity } from '../../shared/catalog';
+import { usePendingTrade } from './usePendingTrade';
+import { TradeRecovery } from './TradeRecovery';
 import { apiFetch } from '../lib/api';
 import { formatHafverCoins } from '../../shared/economy';
 import './WarehouseScreen.css';
 
 type HeldItem = { item_id: string; definition: Partial<CollectionItem> & { itemId?: string; name: string; description: string; rarity: string; icon?: string }; quantity: number; acquired_at: string; sources: Array<{ seasonId: string; taskId: string; acquiredAt: string }>; is_locked: boolean; is_showcased: boolean };
 type Sale = { operation_id: string; items: Array<{ name: string; quantity: number; total: number }>; coins: number; created_at: string };
-type Props = { account: string; onExit: () => void; onLogout: () => void };
+type Props = { userId: string; account: string; onExit: () => void; onLogout: () => void };
 const rarityLabels: Record<CollectionRarity, string> = { 'small-purple': '小紫', 'small-gold': '小金', 'large-gold': '大金', 'small-red': '小红', 'large-red': '大红' };
 const rarityOrder: Record<CollectionRarity, number> = { 'small-purple': 1, 'small-gold': 2, 'large-gold': 3, 'small-red': 4, 'large-red': 5 };
 const money = formatHafverCoins;
@@ -27,7 +29,7 @@ function Artwork({ item, dim = false }: { item: Pick<CollectionItem, 'id' | 'nam
   </svg><span className="wh-art-ref">临时矢量稿 · {item.imageKey.toUpperCase()}</span></>}</div>;
 }
 
-export function WarehouseScreen({ account, onExit, onLogout }: Props) {
+export function WarehouseScreen({ userId, account, onExit, onLogout }: Props) {
   const [items, setItems] = useState<HeldItem[]>([]);
   const [seasonalCatalog, setSeasonalCatalog] = useState<CollectionItem[]>([]);
   const [balance, setBalance] = useState(0);
@@ -46,21 +48,37 @@ export function WarehouseScreen({ account, onExit, onLogout }: Props) {
   const [selected, setSelected] = useState<string | null>(null);
   const [marked, setMarked] = useState<string[]>([]);
   const [confirmSale, setConfirmSale] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [savingPreferences, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
 
+  const latest = useRef(0);
   async function refresh() {
+    const request = ++latest.current;
     setLoading(true); setError('');
     try {
       const [invResponse, walletResponse, seasonResponse, profileResponse] = await Promise.all([apiFetch('/api/inventory'), apiFetch('/api/wallet'), apiFetch('/api/seasons'), apiFetch('/api/profile')]);
       if (![invResponse, walletResponse, seasonResponse, profileResponse].every(response => response.ok)) throw new Error('服务器连接失败。检查网络或重新登录后再试。');
       const inv = await invResponse.json(); const wallet = await walletResponse.json(); const seasonData = await seasonResponse.json(); const profile = await profileResponse.json();
+      if (request !== latest.current) return;
       setItems(inv.items ?? []); setSales(inv.sales ?? []); setTransactions(inv.transactions??[]); setBalance(Number(wallet.wallets?.find((row: any) => row.currency === 'learning-coin')?.balance ?? 0)); setSeasons(seasonData.seasons?.map((row: any) => ({ id: row.id, title: row.title, tasks: Object.fromEntries((row.state?.campaign?.stages ?? []).flatMap((stage: any) => stage.tasks ?? []).map((task: any) => [task.id, task.title])) })) ?? []);
       setSeasonalCatalog((profile.seasonalCollectibles ?? []).map((item: any) => item.definition as CollectionItem));
-    } catch (cause) { setError(cause instanceof Error ? cause.message : '库存暂时不可用。'); }
-    finally { setLoading(false); }
+    } catch {
+      if (request === latest.current) setError('服务器连接失败。检查网络或重新登录后再试。');
+    } finally { if (request === latest.current) setLoading(false); }
   }
-  useEffect(() => { void refresh(); }, []);
+  useEffect(() => { void refresh(); return () => { ++latest.current; }; }, []);
+  const trade = usePendingTrade(userId, {
+    refresh,
+    invalidate() { setConfirmSale(false); setMarked([]); setNotice(''); },
+    rejected(message) { setNotice(message); setMarked([]); },
+    confirmed(result) {
+      setMarked([]);
+      if (result.kind === 'sale') setNotice(`已入账 ${money(result.total)} 哈弗币。`);
+      else if (result.kind === 'purchase') setNotice(`已购买 ${result.title} ×${result.quantity}，扣除 ${money(result.total)} 哈弗币。`);
+      else setNotice('获得 ' + result.items.map(item => item.name + ' ×' + item.quantity).join('、') + ' · 结果已由服务器保存');
+    },
+  });
+  const busy = trade.busy || savingPreferences || loading || !!error;
 
   const heldById = useMemo(() => new Map(items.map(item => [item.item_id, item])), [items]);
   const catalog = useMemo(() => {
@@ -98,28 +116,30 @@ export function WarehouseScreen({ account, onExit, onLogout }: Props) {
     finally { setBusy(false); }
   }
   function toggleMarked(id: string) { setMarked(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id]); }
-  async function sellMarked() {
-    if (!marked.length) return;
-    setBusy(true); setNotice('');
-    try {
-      const response = await apiFetch('/api/inventory/sell', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operationId: crypto.randomUUID(), items: marked.map(itemId => ({ itemId, quantity: heldById.get(itemId)?.quantity ?? 0 })) }) });
-      const body = await response.json(); if (!response.ok) throw new Error(body.error === 'ITEM_LOCKED' ? '锁定中的收藏不能出售。' : body.error === 'INSUFFICIENT_ITEM_QUANTITY' ? '库存数量已变化，请刷新后重新选择。' : `出售失败（${body.error ?? response.status}）。`);
-      setMarked([]); setConfirmSale(false); setNotice(`已入账 ${money(Number(body.sale.coins))} 哈弗币。`); await refresh();
-    } catch (cause) { setNotice(cause instanceof Error ? cause.message : '出售失败，请重试。'); }
-    finally { setBusy(false); }
+  function sellMarked() {
+    if (!marked.length || busy) return;
+    const items = marked.map(itemId => ({ itemId, quantity: heldById.get(itemId)?.quantity ?? 0 }));
+    setConfirmSale(false);
+    setNotice('');
+    trade.submit({ kind: 'sale', items, expectedTotal: sellTotal });
   }
-  async function openSelectedBox(){if(!selectedBox||!selectedHeld)return;setBusy(true);try{const response=await apiFetch('/api/inventory/open',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({operationId:crypto.randomUUID(),boxId:selectedBox,quantity:1})});const body=await response.json();if(!response.ok)throw new Error(body.error??'开箱失败');const item=body.opening.results[0].item;setNotice(`获得 ${item.name} · ${item.rarity} · 结果已由服务器保存`);await refresh();}catch(error){setNotice(error instanceof Error?error.message:'开箱失败。')}finally{setBusy(false)}}
+  function openSelectedBox() {
+    if (!selectedBox || !selectedHeld || busy) return;
+    setNotice('');
+    trade.submit({ kind: 'open', boxId: selectedBox, quantity: 1 });
+  }
 
   return <main className="warehouse-page">
     <header className="wh-topbar"><button className="wh-brand" onClick={onExit}><span className="wh-brand-mark">9</span><span>NINEGRID <small>FIELD ARCHIVE</small></span></button><div className="wh-breadcrumb">个人账户 <b>/</b> 仓库</div><div className="wh-account"><span>{account}</span><button onClick={onLogout}>退出</button></div></header>
     <section className="wh-intro"><div><span className="wh-kicker"><span/> ACCOUNT SHARED INVENTORY</span><h1>行动仓库</h1><p>跨赛季保存的个人收藏。物品的展示估值用于收藏统计，回收价才是可入账的哈弗币。</p></div><button className="wh-back" onClick={onExit}><ArrowLeft size={15}/> 返回课程</button></section>
     <section className="wh-metrics" aria-label="仓库统计"><article><small>哈弗币余额</small><strong>{money(balance)}</strong><span>账户共享余额</span></article><article><small>持有物品</small><strong>{money(items.reduce((sum,item)=>sum+item.quantity,0))}<i> 件</i></strong><span>{ownedKinds} 种不同物品</span></article><article><small>图鉴完成度</small><strong>{catalogHeldKinds}<i> / {COLLECTION_CATALOG.length}</i></strong><span>{completionPercent === 0 && catalogHeldKinds ? '<1%' : `${completionPercent}%`} 已收集种类</span></article><article><small>图鉴展示估值</small><strong>{money(estimated)}</strong><span>参考估值，不等于余额</span></article><article><small>可出售回收</small><strong>{money(items.reduce((sum,held)=>sum+(!held.is_locked?(COLLECTION_CATALOG.find(item=>item.id===held.item_id)?.sellPrice??0)*held.quantity:0),0))}</strong><span>已排除锁定和未知旧藏品</span></article></section>
     <div className="wh-subbar"><div className="wh-tabs"><button className={tab==='owned'?'active':''} onClick={()=>{setTab('owned');setPage(0);setSelected(null)}}>我的仓库 <span>{ownedKinds}</span></button><button className={tab==='catalog'?'active':''} onClick={()=>{setTab('catalog');setPage(0);setSelected(null)}}>完整图鉴 <span>{COLLECTION_CATALOG.length}</span></button></div><div className="wh-total">图鉴规格 {Object.entries(CATALOG_RARITY_COUNTS).map(([key,count])=><span key={key}>{rarityLabels[key as CollectionRarity]} {count}</span>)}</div></div>
+    <TradeRecovery trade={trade}/>
     {error && <div className="wh-error" role="alert"><strong>仓库暂时不可用</strong><span>{error}</span><button onClick={()=>void refresh()}>重新连接</button></div>}
     {notice && <div className="wh-notice" role="status">{notice}<button aria-label="关闭提示" onClick={()=>setNotice('')}><X size={14}/></button></div>}
     <section className="wh-workbench"><div className="wh-main">
       <div className="wh-controls"><label className="wh-search"><Search size={16}/><input aria-label="搜索藏品名称" value={search} onChange={event=>{setSearch(event.target.value);setPage(0)}} placeholder="搜索藏品名称"/></label><label><span>稀有度</span><select value={rarity} onChange={event=>{setRarity(event.target.value);setPage(0)}}><option value="">全部</option>{Object.entries(rarityLabels).map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label><label><span>类别</span><select value={category} onChange={event=>{setCategory(event.target.value);setPage(0)}}><option value="">全部类别</option>{['电子设备','工具零件','医疗用品','贵重物','情报档案','研究样本','纪念物','保险箱','旧版收藏'].map(value=><option key={value}>{value}</option>)}</select></label><label><span>来源赛季</span><select value={season} onChange={event=>{setSeason(event.target.value);setPage(0)}}><option value="">全部赛季</option>{seasons.map(value=><option key={value.id} value={value.id}>{value.title}</option>)}</select></label><label><span>排序</span><select value={sort} onChange={event=>setSort(event.target.value)}><option value="rarity">稀有度</option><option value="price">回收价</option><option value="recent">获得时间</option><option value="quantity">持有数量</option></select></label></div>
-      <div className="wh-grid-heading"><div><span className="wh-live-dot"/><strong>{tab==='owned'?'持有物品':'收藏图鉴'}</strong><small>{rows.length} 项</small></div><div className="wh-bulk"><button onClick={()=>setMarked(rows.flatMap(row=>row.catalog && row.held && !row.held.is_locked && row.catalog.sellable ? [row.catalog.id] : []))} disabled={tab!=='owned'}>选择可售</button><button onClick={()=>setMarked([])} disabled={!marked.length}>取消选择</button><button className="wh-sell" onClick={()=>setConfirmSale(true)} disabled={!marked.length}>出售已选 · {money(sellTotal)}</button></div></div>
+      <div className="wh-grid-heading"><div><span className="wh-live-dot"/><strong>{tab==='owned'?'持有物品':'收藏图鉴'}</strong><small>{rows.length} 项</small></div><div className="wh-bulk"><button onClick={()=>setMarked(rows.flatMap(row=>row.catalog && row.held && !row.held.is_locked && row.catalog.sellable ? [row.catalog.id] : []))} disabled={tab!=='owned'}>选择可售</button><button onClick={()=>setMarked([])} disabled={!marked.length}>取消选择</button><button className="wh-sell" onClick={()=>setConfirmSale(true)} disabled={busy||!marked.length}>出售已选 · {money(sellTotal)}</button></div></div>
       {loading ? <div className="wh-state">正在读取账户仓库…</div> : !rows.length ? <div className="wh-state"><span>⌕</span><strong>{tab==='owned' && !search && !rarity && !category && !season ? '仓库尚无藏品' : '没有符合条件的藏品'}</strong><p>{tab==='owned'?'完成课程行动后，服务器奖励会记录在此账号的仓库。':'调整筛选条件后继续查看图鉴。'}</p><button onClick={()=>{setSearch('');setRarity('');setCategory('');setSeason('')}}>清除筛选</button></div> : <><div className="wh-grid">{visible.map(({catalog,held,isBox})=>{const definition=catalog??{id:held!.item_id,name:held!.definition.name,category:(isBox?'保险箱':'旧版收藏') as string,rarity:'small-purple' as const,size:'?',imageKey:held!.item_id,description:held!.definition.description,displayValue:0,sellPrice:0,limited:false,sellable:false,seasonId:null,version:0};const count=held?.quantity??0;const isSelected=selected===definition.id;return <article key={definition.id} className={`wh-card rarity-${definition.rarity} ${isSelected?'chosen':''} ${!count?'uncollected':''}`}>
         {tab==='owned' && catalog && held && <label className="wh-check"><input type="checkbox" checked={marked.includes(catalog.id)} onChange={()=>toggleMarked(catalog.id)} aria-label={`选择${catalog.name}出售`}/></label>}
         <button className="wh-card-open" onClick={()=>setSelected(definition.id)} aria-label={`查看${definition.name}详情`}><Artwork item={definition} dim={!count}/><span className="wh-card-flags">{isBox&&<i>保险箱</i>}{held?.is_locked&&<i><LockKeyhole size={11}/>锁定</i>}{held?.is_showcased&&<i className="showcase"><Sparkles size={11}/>展示</i>}{!count&&<i className="missing">未收集</i>}</span><span className="wh-card-name">{definition.name}</span><span className="wh-card-meta">{definition.category} <i>/</i> {isBox?'待开启':rarityLabels[definition.rarity]}</span><span className="wh-card-foot"><b>{count ? `× ${count}` : '—'}</b><span>{definition.sellable&&count?`回收 ${money(definition.sellPrice)}`:isBox&&count?'待开箱':'未入库'}</span></span></button>
@@ -127,7 +147,7 @@ export function WarehouseScreen({ account, onExit, onLogout }: Props) {
       <section className="wh-sales"><div><span className="wh-kicker">ACCOUNT TRANSACTION LOG</span><h3>最近账户记录</h3><small>学习发放、购买、开箱、出售和挑战结算都保留来源。</small></div>{transactions.length ? <ul>{transactions.slice(0,8).map((row,index)=>{const kind=row.kind;const label=kind==='sale'?'出售藏品':kind==='purchase'?'购买保险箱':kind==='open'?'开启保险箱':kind?.startsWith('challenge_')?`学习挑战 · ${kind.replace('challenge_','')}`:kind==='review'?'复习奖励':'学习奖励';const value=kind==='sale'?`+${money(Number(row.coins))} 币`:kind==='purchase'?`−${money(Number(row.result?.total))} 币`:kind==='challenge_passed'?row.reward_item?.name??'通过':kind==='challenge_technical_refund'?`退回 ${money(Number(row.entry_fee))} 币`:kind?.startsWith('challenge_')?`入场 −${money(Number(row.entry_fee))} 币`:kind==='open'?(row.result?.results??[]).map((entry:any)=>entry.item?.name).join('、'):`${row.result?.quantity??''}`;return <li key={row.operation_id??row.id??`${kind}-${index}`}><span>{dateText(row.created_at??row.started_at)} · {label}{kind==='open'||kind==='challenge_passed'?` · ${value}`:''}</span><b>{kind==='sale'||kind==='challenge_technical_refund'||kind==='challenge_passed'?value:kind==='purchase'||kind?.startsWith('challenge_')?value:''}</b></li>})}</ul> : <p>暂无交易记录</p>}</section>
     </div>
     <aside className="wh-detail">{selectedDefinition ? <><div className={`wh-detail-art rarity-${selectedDefinition.rarity}`}><Artwork item={selectedDefinition}/></div><div className="wh-detail-title"><div><span className="wh-kicker">ITEM INSPECTION · {selectedDefinition.id}</span><h2>{selectedDefinition.name}</h2></div><button onClick={()=>setSelected(null)} aria-label="关闭详情"><X size={16}/></button></div><p className="wh-detail-desc">{selectedDefinition.description}</p><div className="wh-detail-tags"><span>{selectedDefinition.category}</span><span>{rarityLabels[selectedDefinition.rarity]}</span><span>{selectedDefinition.size}</span>{selectedDefinition.limited&&<span>赛季限定</span>}</div><dl className="wh-detail-values"><div><dt>展示估值</dt><dd>{money(selectedDefinition.displayValue)} <small>收藏参考</small></dd></div><div><dt>出售回收价</dt><dd>{selectedDefinition.sellable?money(selectedDefinition.sellPrice):'不可出售'} <small>{selectedDefinition.limited?'限定品按配置不可出售':'服务器固定价格'}</small></dd></div><div><dt>持有数量</dt><dd>{selectedHeld?.quantity??0}</dd></div><div><dt>首次获得</dt><dd>{dateText(selectedHeld?.acquired_at)}</dd></div></dl>{selectedHeld?.sources?.length ? <div className="wh-source"><strong>获得来源</strong>{selectedHeld.sources.map((source,index)=>{const origin=seasons.find(item=>item.id===source.seasonId);const label=source.seasonId==='purchase'?'商城购买':source.seasonId==='box-open'?'保险箱开出':source.seasonId==='challenge'?'学习挑战':origin?.title??`赛季 ${source.seasonId}`;return <p key={`${source.seasonId}-${source.taskId}-${index}`}>{label} · {origin?.tasks[source.taskId]??source.taskId}</p>})}</div> : <div className="wh-source"><strong>来源</strong><p>{selectedHeld?'旧版库存，历史来源未记录':'尚未收集 · 不属于真实持有库存'}</p></div>}
-      {selectedHeld&&selectedBox?<div className="wh-detail-actions"><p>保险箱会在服务器事务中消耗，随机结果保存到共享仓库；网络中断后可在商城交易记录中找回结果。</p><button className="wh-sell" disabled={busy} onClick={()=>void openSelectedBox()}><Sparkles size={15}/>开启一个 · 持有 {selectedHeld.quantity}</button></div>:selectedHeld&&<div className="wh-detail-actions"><button disabled={busy} onClick={()=>void savePreferences([{itemId:selectedHeld.item_id,locked:!selectedHeld.is_locked,showcased:selectedHeld.is_showcased}])}>{selectedHeld.is_locked?<UnlockKeyhole size={15}/>:<LockKeyhole size={15}/>} {selectedHeld.is_locked?'解除收藏锁定':'锁定收藏'}</button><button disabled={busy} onClick={()=>void savePreferences([{itemId:selectedHeld.item_id,locked:selectedHeld.is_locked,showcased:!selectedHeld.is_showcased}])}><Sparkles size={15}/>{selectedHeld.is_showcased?'取消主页展示':'设为主页展示'}</button>{selectedCatalog?.sellable&&!selectedHeld.is_locked&&<button className="wh-sell" onClick={()=>{setMarked([selectedCatalog.id]);setConfirmSale(true)}}><Tag size={15}/>出售全部 · {money(selectedCatalog.sellPrice*selectedHeld.quantity)}</button>}</div>}
+      {selectedHeld&&selectedBox?<div className="wh-detail-actions"><p>保险箱会在服务器事务中消耗，随机结果保存到共享仓库；网络中断后可在商城交易记录中找回结果。</p><button className="wh-sell" disabled={busy} onClick={()=>void openSelectedBox()}><Sparkles size={15}/>开启一个 · 持有 {selectedHeld.quantity}</button></div>:selectedHeld&&<div className="wh-detail-actions"><button disabled={busy} onClick={()=>void savePreferences([{itemId:selectedHeld.item_id,locked:!selectedHeld.is_locked,showcased:selectedHeld.is_showcased}])}>{selectedHeld.is_locked?<UnlockKeyhole size={15}/>:<LockKeyhole size={15}/>} {selectedHeld.is_locked?'解除收藏锁定':'锁定收藏'}</button><button disabled={busy} onClick={()=>void savePreferences([{itemId:selectedHeld.item_id,locked:selectedHeld.is_locked,showcased:!selectedHeld.is_showcased}])}><Sparkles size={15}/>{selectedHeld.is_showcased?'取消主页展示':'设为主页展示'}</button>{selectedCatalog?.sellable&&!selectedHeld.is_locked&&<button className="wh-sell" disabled={busy} onClick={()=>{setMarked([selectedCatalog.id]);setConfirmSale(true)}}><Tag size={15}/>出售全部 · {money(selectedCatalog.sellPrice*selectedHeld.quantity)}</button>}</div>}
     </> : <div className="wh-detail-empty"><ShieldCheck size={28}/><strong>选择一件藏品</strong><p>查看物品档案、来源赛季、估值与仓库操作。</p></div>}</aside></section>
     <footer className="wh-footer"><span>原创虚构收藏 · 服务器账号资产</span><span>{GENERATED_CATALOG_IMAGE_IDS.size}/155 件图鉴使用独立原创生成图片，其余为临时原创矢量稿</span></footer>
       {confirmSale&&<div className="wh-modal-backdrop" role="presentation" onClick={()=>!busy&&setConfirmSale(false)}><section className="wh-modal" role="dialog" aria-modal="true" aria-labelledby="wh-sale-heading" onClick={event=>event.stopPropagation()}><span className="wh-kicker">SERVER SETTLEMENT</span><h2 id="wh-sale-heading">确认出售</h2><p>出售后将从账户共享仓库扣除下列物品，并按固定回收价增加哈弗币。</p><ul>{marked.map(id=>{const item=catalog.find(entry=>entry.id===id)!;const quantity=heldById.get(id)?.quantity??0;return <li key={id}><span>{item.name} × {quantity}</span><b>{money(item.sellPrice*quantity)}</b></li>})}</ul><div className="wh-modal-total"><span>回收合计</span><strong>{money(sellTotal)} 哈弗币</strong></div><div className="wh-modal-actions"><button onClick={()=>setConfirmSale(false)} disabled={busy}>取消</button><button className="wh-sell" onClick={()=>void sellMarked()} disabled={busy}>{busy?'正在结算…':'确认出售'}</button></div></section></div>}

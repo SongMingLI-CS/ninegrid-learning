@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { COLLECTION_CATALOG } from '../shared/catalog';
 import { WarehouseScreen } from '../src/components/WarehouseScreen';
-import { formatHafverCoins } from '../shared/economy';
+import { ECONOMY_VERSION, formatHafverCoins } from '../shared/economy';
 
 const item = COLLECTION_CATALOG[0];
 let inventory: any;
@@ -14,6 +14,10 @@ function response(body: unknown) { return new Response(JSON.stringify(body), { s
 function serve() {
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    if (url === '/api/status') return response({ accounts: true, configured: false });
+    if (url === '/api/auth/csrf') return response({ token: 'synthetic-check' });
+    if (init?.method === 'POST' && new Headers(init.headers).get('x-csrf-token') !== 'synthetic-check')
+      throw new Error('Protected write missing session check');
     if (url === '/api/inventory' && (!init?.method || init.method === 'GET')) return response(inventory);
     if (url === '/api/wallet') return response(wallet);
     if (url === '/api/seasons') return response(seasons);
@@ -21,7 +25,7 @@ function serve() {
     if (url === '/api/inventory/preferences') return response({ saved: 1 });
     if (url === '/api/inventory/sell') {
       const request = JSON.parse(String(init?.body));
-      inventory = { items: [], sales: [{ operation_id: request.operationId, items: [{ name: item.name, quantity: 2, total: item.sellPrice * 2 }], coins: item.sellPrice * 2, created_at: new Date().toISOString() }] };
+      inventory = { items: [], sales: [{ operation_id: request.operationId, economy_version: ECONOMY_VERSION, items: [{ itemId: item.id, unitPrice: item.sellPrice, name: item.name, quantity: 2, total: item.sellPrice * 2 }], coins: item.sellPrice * 2, created_at: new Date().toISOString() }] };
       wallet = { wallets: [{ currency: 'learning-coin', balance: item.sellPrice * 2 }] };
       return response({ sale: inventory.sales[0], idempotent: false });
     }
@@ -35,7 +39,7 @@ describe('independent warehouse page', () => {
   it('separates owned inventory from the 155-item catalog and reports collection by kinds', async () => {
     inventory = { items: [{ item_id: item.id, definition: item, quantity: 2, acquired_at: '2026-10-10T08:00:00Z', sources: [{ seasonId: 'season-a', taskId: 'numpy-lesson' }], is_locked: false, is_showcased: false }], sales: [] };
     wallet = { wallets: [{ currency: 'learning-coin', balance: 50 }] }; serve();
-    const { container } = render(<WarehouseScreen account="learner@example.com" onExit={() => {}} onLogout={() => {}} />);
+    const { container } = render(<WarehouseScreen userId="synthetic-user" account="learner@example.com" onExit={() => {}} onLogout={() => {}} />);
     expect(await screen.findByText('行动仓库')).toBeTruthy();
     expect(container.querySelector('.wh-art img')?.getAttribute('src')).toBe('/assets/catalog/items/small-purple-01.webp');
     expect(screen.getByLabelText('仓库统计').textContent).toContain('1 / 155');
@@ -49,7 +53,7 @@ describe('independent warehouse page', () => {
   it('previews batch recovery value, then updates the account balance and quantity after sale', async () => {
     inventory = { items: [{ item_id: item.id, definition: item, quantity: 2, acquired_at: '2026-10-10T08:00:00Z', sources: [], is_locked: false, is_showcased: false }], sales: [] };
     wallet = { wallets: [{ currency: 'learning-coin', balance: 50 }] }; serve();
-    render(<WarehouseScreen account="learner@example.com" onExit={() => {}} onLogout={() => {}} />);
+    render(<WarehouseScreen userId="synthetic-user" account="learner@example.com" onExit={() => {}} onLogout={() => {}} />);
     const checkbox = await screen.findByRole('checkbox', { name: `选择${item.name}出售` });
     fireEvent.click(checkbox);
     fireEvent.click(screen.getByRole('button', { name: /出售已选/ }));
@@ -64,7 +68,7 @@ describe('independent warehouse page', () => {
   it('excludes locked collections from the default batch-sale action and recovery total', async () => {
     inventory = { items: [{ item_id: item.id, definition: item, quantity: 2, acquired_at: '2026-10-10T08:00:00Z', sources: [], is_locked: true, is_showcased: false }], sales: [] };
     wallet = { wallets: [{ currency: 'learning-coin', balance: 50 }] }; serve();
-    render(<WarehouseScreen account="learner@example.com" onExit={() => {}} onLogout={() => {}} />);
+    render(<WarehouseScreen userId="synthetic-user" account="learner@example.com" onExit={() => {}} onLogout={() => {}} />);
     await screen.findByRole('checkbox', { name: `选择${item.name}出售` });
     const saleTotal = screen.getByRole('button', { name: /出售已选 · 0/ });
     expect(saleTotal.hasAttribute('disabled')).toBe(true);

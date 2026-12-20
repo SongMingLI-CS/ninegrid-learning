@@ -2,34 +2,49 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   Activity, Aperture, ArrowDown, ArrowRight, ArrowUpRight, Award, BookOpen, Check,
   ChevronDown, ChevronLeft, ChevronRight, CircleCheck, CircleHelp, Clock3, Crosshair,
-  FileText, Fingerprint, Flame, Headphones, KeyRound, Layers2, LockKeyhole, Maximize2, Backpack,
-  Menu, Orbit, Play, Plus, Radio, RotateCcw, Search, Send, Settings2, ShieldCheck,
-  Sparkles, SquareArrowOutUpRight, Swords, Target, TerminalSquare, Trophy, UserRound, X, Zap,
+  FileText, Fingerprint, Flame, Headphones, KeyRound, Layers2, LockKeyhole, Maximize2,
+  Orbit, Play, Plus, Radio, RotateCcw, Search, Send, Settings2, ShieldCheck,
+  Sparkles, SquareArrowOutUpRight, Target, TerminalSquare, Trophy, X, Zap,
 } from 'lucide-react';
-import type { Campaign, GoalInput, LearningState, Task, TaskProgress } from '../shared/types';
+import type { Campaign, GoalInput, LearningState, ReviewCard, Task, TaskProgress } from '../shared/types';
 import { planCurriculumBudget, type CurriculumOutline } from '../shared/curriculum';
 import { formatHafverCoins } from '../shared/economy';
-import { campaignSchema } from '../shared/schema';
-import { completeTask, buildDailySchedule, createProgressForCampaign, getStats, getTaskReward, isTaskUnlocked, markSelfChecked, rateReview, setEvaluation, setEvidence, setSupplementalEvidence, switchCampaign, updateObjective, cacheLesson, recordAttempt, recordGridOutcome, activateTask } from './lib/engine';
+import { campaignSchema, learningStateSchema } from '../shared/schema';
+import { completeTask, buildDailySchedule, orderedReviews, createProgressForCampaign, getStats, getTaskReward, isTaskUnlocked, markSelfChecked, rateReview, setEvaluation, setEvidence, setSupplementalEvidence, switchCampaign, updateObjective, cacheLesson, recordAttempt, recordGridOutcome, activateTask } from './lib/engine';
 import { loadStateSafely, saveStateSafely, exportState, importState } from './lib/storage';
+import { MainNavigation, type Tab } from './components/MainNavigation';
 import { LessonWorkspace } from './components/LessonWorkspace';
 import { TodaySchedule } from './components/TodaySchedule';
 import { YouTubeResources } from './components/YouTubeResources';
 import type { VerifiedVideo } from '../server/youtube';
-import { AccountGate, type AccountUser } from './components/AccountGate';
+import { AccountGate, isAccountUser, type AccountUser } from './components/AccountGate';
 import { InventoryScreen } from './components/InventoryScreen';
 const WarehouseScreen = lazy(() => import('./components/WarehouseScreen').then(module => ({ default: module.WarehouseScreen })));
 const ShopScreen = lazy(() => import('./components/ShopScreen').then(module => ({ default: module.ShopScreen })));
 const ChallengesScreen = lazy(() => import('./components/ChallengesScreen').then(module => ({ default: module.ChallengesScreen })));
 const ProfileScreen = lazy(() => import('./components/ProfileScreen').then(module => ({ default: module.ProfileScreen })));
-import { apiFetch } from './lib/api';
-import { setStorageScope } from './lib/storage';
+import { apiFetch, detectService } from './lib/api';
+import { rawGuestBackup, setStorageScope } from './lib/storage';
+import { type ReviewDraft, type ReviewScope, readReviewDraft, replaceReviewDraft } from './lib/reviewDraft';
 import { NUMPY_DEMO_CAMPAIGN } from './lib/numpyDemo';
 import { extractGoalPreferences, type ExtractedGoalPreferences } from './lib/goalParser';
-import { reconcileServerState, savePendingDraft, readPendingDraft, clearPendingDraft, discardPendingDraft } from './lib/serverSync';
+import { type ServerSeason, resolveSeasonDraft, matchesReviewReceipt, validSeasonList, reconcileServerState, savePendingDraft, readPendingDraft, clearPendingDraft, discardPendingDraft,
+  type PendingReview, clearPendingReview, readPendingReview, savePendingReview } from './lib/serverSync';
 import { getDailyBudgetMinutes, markVideoWatched, scheduleVideo as addVideoToSchedule } from './lib/videoSchedule';
 
-type Tab = 'missions' | 'today' | 'workspace' | 'archive' | 'reviews' | 'inventory' | 'shop' | 'challenges' | 'profile';
+function downloadArchive(content: string, filename: string) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([content], { type: 'application/json' }));
+  link.download = filename;
+  try { link.click(); } finally { URL.revokeObjectURL(link.href); }
+}
+
+function assertServerSeason(season: ServerSeason, expectedId: string, minimumRevision = 1): void {
+  if (!expectedId || season?.id !== expectedId || !Number.isSafeInteger(season.revision) || season.revision < minimumRevision ||
+      !['active', 'paused', 'archived'].includes(season.lifecycleStatus ?? '') ||
+      !learningStateSchema.safeParse(season.state).success) throw new Error('服务器赛季不完整或版本异常。');
+}
+
 const pathTab = (path: string): Tab | undefined => ({ '/inventory':'inventory','/shop':'shop','/challenges':'challenges','/profile':'profile' } as Record<string,Tab>)[path];
 type Notification = { title: string; body?: string; tone?: 'success' | 'warning' } | null;
 type Connection = { configured: boolean; model: string; accounts?: boolean };
@@ -80,6 +95,12 @@ function App() {
   const [connection, setConnection] = useState<Connection>({ configured: false, model: 'deepseek-flash' });
   const [accountUser, setAccountUser] = useState<AccountUser | null>(null);
   const [authLoaded, setAuthLoaded] = useState(false);
+  const [serviceFailed, setServiceFailed] = useState(false);
+  const [serviceAttempt, setServiceAttempt] = useState(0);
+  const [assetsPending, setAssetsPending] = useState(false);
+  const [resumeError, setResumeError] = useState(false);
+  const retryResume = useRef<(() => void) | null>(null);
+  const assetSequence = useRef(0);
   const [scopedUserId, setScopedUserId] = useState<string>();
   const [serverSeasons, setServerSeasons] = useState<Array<{ id: string; revision: number; title: string; state: LearningState; createdAt?: string; updatedAt?: string; lifecycleStatus?: 'active'|'paused'|'archived' }>>([]);
   const [currentSeasonId, setCurrentSeasonId] = useState('');
@@ -114,7 +135,7 @@ function App() {
   const [gridDrafts, setGridDrafts] = useState<Record<string, string>>({});
   const activeRequest = useRef<AbortController | null>(null);
   const archiveRequest = useRef<AbortController | null>(null);
-  const serverArchive = useRef<{ id: string; revision: number; userId: string; conflicted?: boolean; lifecycleStatus?: 'active'|'paused'|'archived' } | null>(null);
+  const serverArchive = useRef<{ id: string; revision: number; userId: string; confirmed: LearningState; conflicted?: boolean; draftBlocked?: boolean; failedSnapshot?: LearningState; lifecycleStatus?: 'active'|'paused'|'archived' } | null>(null);
   const archiveWriteQueue = useRef<Promise<void>>(Promise.resolve());
   const seasonSwitchSequence = useRef(0);
   const seasonSelectionQueue = useRef<Promise<void>>(Promise.resolve());
@@ -125,12 +146,19 @@ function App() {
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const [seconds, setSeconds] = useState(0);
   const [reviewRating, setReviewRating] = useState(3);
-  const [selectedReviewTaskId, setSelectedReviewTaskId] = useState<string>();
+  const [selectedReview, setSelectedReview] = useState<ReviewCard>();
+  const [pendingReview, setPendingReview] = useState<PendingReview | null>(null);
+  const [checkingReview, setCheckingReview] = useState(false);
+  const [reviewWarning, setReviewWarning] = useState('');
+  const [reviewSending, setReviewSending] = useState(false);
+  const [reviewClock, setReviewClock] = useState(() => Date.now());
   const [reviewAnswer, setReviewAnswer] = useState('');
+  const [draftOutdated, setDraftOutdated] = useState(false);
+  const [reviewStorageMessage, setReviewStorageMessage] = useState('');
+  const draftRef = useRef<ReviewDraft | null>(null);
   const [reviewHintUsed, setReviewHintUsed] = useState(false);
   const [reviewRevealed, setReviewRevealed] = useState(false);
   const [note, setNote] = useState('');
-  const [mobileNav, setMobileNav] = useState(false);
   const [diagnosticMode, setDiagnosticMode] = useState(false);
   const [hideCompletedTasks, setHideCompletedTasks] = useState(false);
 
@@ -151,8 +179,27 @@ function App() {
   const stageCount = campaign.stages.length;
   const activeChainId = currentStage?.chains?.some(chain => chain.id === selectedChainId) ? selectedChainId : currentStage?.chains?.find(chain => chain.track === 'main')?.id;
   const visibleStageTasks = currentStage?.chains?.length && activeChainId ? currentStage.tasks.filter(item => (currentStage.chains?.find(chain => chain.id === activeChainId)?.taskIds ?? []).includes(item.id)) : currentStage?.tasks ?? [];
-  const dueReview = state.reviews.filter(card => new Date(card.dueAt).getTime() <= Date.now());
-  const nextReview = state.reviews.find(card => new Date(card.dueAt).getTime() <= Date.now());
+  const cards = useMemo(() => orderedReviews(state.reviews), [state.reviews]);
+  const now = Date.now();
+  const dueReview = cards.filter(card => Date.parse(card.dueAt) <= now);
+  const nextReview = dueReview[0];
+  const selectedDue = selectedReview && dueReview.find(card => card.taskId === selectedReview.taskId &&
+    card.dueAt === selectedReview.dueAt && card.history.length === selectedReview.history.length);
+  const activeReview = pendingReview
+    ? dueReview.find(card => card.taskId === pendingReview.intent.taskId && card.dueAt === pendingReview.intent.expectedDueAt
+      && card.history.length === pendingReview.intent.expectedHistoryCount)
+    : draftOutdated ? undefined
+    : selectedDue ?? (reviewAnswer ? undefined : nextReview);
+  const readOnly = !!accountUser && (!serverArchive.current || serverArchive.current.conflicted || serverArchive.current.lifecycleStatus === 'paused'
+    || serverArchive.current.lifecycleStatus === 'archived');
+  useEffect(() => {
+    const next = cards.find(card => Date.parse(card.dueAt) > Date.now());
+    const midnight = new Date();
+    midnight.setHours(24, 0, 0, 0);
+    const wakeAt = Math.min(midnight.getTime(), next ? Date.parse(next.dueAt) : Infinity);
+    const timer = window.setTimeout(() => setReviewClock(Date.now()), Math.max(1, wakeAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [cards, reviewClock]);
   const localDate = new Date().toLocaleDateString('sv-SE');
   const dailyPlan = state.schedules?.[localDate] ?? buildDailySchedule(campaign, state.progress, state.reviews, localDate, state.dailyAdjustments?.[localDate] ?? scheduleAdjustment);
   const readyTasks = allTasks.filter(item => state.progress[item.id]?.status !== 'completed' && isTaskUnlocked(campaign, state.progress, item.id));
@@ -173,8 +220,14 @@ function App() {
     return () => cancelAnimationFrame(frame);
   }, [tab, selectedTaskId, selectedStage, activeChainId]);
 
-  const update = useCallback((next: LearningState) => {
-    if (currentAccountId.current && (!serverArchive.current || serverArchive.current.lifecycleStatus === 'paused' || serverArchive.current.lifecycleStatus === 'archived')) return;
+  const saveGuestResult = (next: LearningState) => {
+    if (loaded.warning && !allowOverwrite) throw new Error('原存档无法读取。请先导出旧存档，并确认允许使用新存档。');
+    const saved = saveStateSafely(next);
+    if (!saved.ok) throw new Error('本机存储失败，请复制并保留答案。' + saved.error);
+  };
+
+  const update = useCallback((next: LearningState | ((previous: LearningState) => LearningState)) => {
+    if (currentAccountId.current && (!serverArchive.current || serverArchive.current.conflicted || serverArchive.current.lifecycleStatus === 'paused' || serverArchive.current.lifecycleStatus === 'archived')) return;
     setState(next);
   }, []);
   const flash = useCallback((value: Notification) => setNotification(value), []);
@@ -193,58 +246,157 @@ function App() {
   const writeServerArchive = async (archive: NonNullable<typeof serverArchive.current>, snapshot: LearningState): Promise<void> => {
     if (archive.lifecycleStatus === 'paused' || archive.lifecycleStatus === 'archived') throw new Error('此赛季为只读，请在个人主页恢复或创建新赛季');
     if (archive.conflicted) throw new Error('档案存在版本冲突，请导出草稿或明确选择服务器版本');
+    if (archive.confirmed === snapshot) return;
     if (snapshot.campaign.id !== currentState.current.campaign.id) throw new DOMException('赛季已切换', 'AbortError');
     setSyncStatus('saving');
-    const response = await apiFetch(`/api/seasons/${archive.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: archive.revision, state: snapshot }), signal: archiveRequest.current?.signal });
-    const payload = await response.json();
-    if (!response.ok) { if (response.status === 409) { archive.conflicted = true; setSyncStatus('conflict'); } else setSyncStatus('error'); throw new Error(response.status === 409 ? '服务器档案版本冲突，草稿已保留，请选择如何恢复' : payload.error ?? '服务器未确认保存'); }
-    if (serverArchive.current === archive) {
-      archive.revision = payload.season.revision;
+    try {
+      const timeout = AbortSignal.timeout(20000);
+      const signal = archiveRequest.current ? AbortSignal.any([archiveRequest.current.signal, timeout]) : timeout;
+      const response = await apiFetch(`/api/seasons/${archive.id}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revision: archive.revision, state: snapshot }), signal,
+      });
+      if (serverArchive.current !== archive) throw new DOMException('档案已切换', 'AbortError');
+      if (response.status === 409) archive.conflicted = true;
+      const payload = await response.json();
+      if (serverArchive.current !== archive) throw new DOMException('档案已切换', 'AbortError');
+      if (!response.ok) {
+        if (payload.error === 'ARCHIVE_REPAIR_REQUIRED') throw new Error('历史档案需要核对，已保留本机草稿');
+        throw new Error(archive.conflicted ? '服务器档案版本冲突，草稿已保留，请选择如何恢复' : '服务器未确认保存');
+      }
+      const season = payload.season;
+      if (season?.id !== archive.id || season.revision !== archive.revision + 1 ||
+          season.state?.campaign?.id !== snapshot.campaign.id || !learningStateSchema.safeParse(season.state).success)
+        throw new Error('档案保存回执无法核对');
+      archive.revision = season.revision;
+      archive.confirmed = season.state;
+      archive.failedSnapshot = undefined;
+      // Use the canonical projection. An answer typed during PUT is a later edit.
+      if (currentState.current === snapshot) {
+        currentState.current = archive.confirmed;
+        setState(archive.confirmed);
+      }
+      setSyncStatus(currentState.current === archive.confirmed ? 'saved' : 'saving');
+      setSaveError('');
+    } catch (error) {
+      if (serverArchive.current === archive) {
+        // A queued autosave must not repeat an explicit PUT with an unknown outcome.
+        // A manual retry or a new edit is still eligible for submission.
+        archive.failedSnapshot = snapshot;
+        setSyncStatus(archive.conflicted ? 'conflict' : 'error');
+        setSaveError(error instanceof Error && error.name === 'Error' ? error.message : '档案保存未确认，请保留本机草稿。');
+      }
+      throw error;
+    }
+    try {
       clearPendingDraft(archive.userId, archive.id, snapshot);
       const latest = readPendingDraft(archive.userId, archive.id);
-      if (latest) savePendingDraft({ ...latest, revision: archive.revision });
-      setSyncStatus(latest ? 'saving' : 'saved');
+      if (latest && latest.revision === archive.revision - 1 &&
+          JSON.stringify(latest.state) === JSON.stringify(currentState.current))
+        savePendingDraft({ ...latest, revision: archive.revision });
+    } catch {
+      setSaveError('服务器已保存，本机辅助缓存暂不可写。');
     }
   };
+  // Every transition into a season uses the same local draft and revision checks.
+  const restoreServerSeason = (userId: string, season: ServerSeason) => {
+    assertServerSeason(season, season.id);
+    const lifecycleStatus = season.lifecycleStatus ?? 'active';
+    let result: ReturnType<typeof resolveSeasonDraft>;
+    let draftBlocked = false;
+    try {
+      const pending = lifecycleStatus === 'active' ? readPendingDraft(userId, season.id) : null;
+      result = resolveSeasonDraft(userId, season, pending, importState);
+      if (result.matched && pending) clearPendingDraft(userId, season.id, pending.state);
+    } catch {
+      // A broken, inaccessible or foreign draft must never be exported as this user's work.
+      result = { state: season.state, status: 'conflict', matched: false };
+      draftBlocked = true;
+    }
+    serverArchive.current = { id: season.id, revision: season.revision, userId, confirmed: season.state,
+      lifecycleStatus, conflicted: result.status === 'conflict', draftBlocked };
+    serverHydrated.current = true;
+    currentState.current = result.state;
+    setState(result.state);
+    setSelectedTaskId(result.state.lastTaskId ?? result.state.campaign.stages[0]?.tasks[0]?.id ?? '');
+    setSelectedStage(0);
+    setSaveError(draftBlocked ? '本机草稿暂时无法核对，原记录已保留。当前只读，请恢复浏览器存储后重新核对。'
+      : result.status === 'conflict' ? '服务器版本已变化，本机草稿已保留。请导出草稿或明确选择服务器版本。' : '');
+    setSyncStatus(result.status);
+  };
+
   const putServerArchive = (snapshot: LearningState): Promise<void> => queueServerRequest(archive => writeServerArchive(archive, snapshot));
   const refreshServerRewards = async (signal?: AbortSignal) => {
-    const requestingUser = currentAccountId.current;
-    const [walletResponse, inventoryResponse] = await Promise.all([apiFetch('/api/wallet', { signal }), apiFetch('/api/inventory', { signal })]);
-    if (!walletResponse.ok || !inventoryResponse.ok) throw new Error('仓库同步失败');
-    const wallet = await walletResponse.json() as { wallets: Array<{ currency: string; balance: number }>; ledger: typeof serverLedger };
-    const inventory = await inventoryResponse.json() as { items: typeof serverInventory };
-    if (signal?.aborted || currentAccountId.current !== requestingUser) return;
-    setServerWallet(wallet.wallets.find(item => item.currency === 'learning-coin')?.balance ?? 0);
-    setServerLedger(wallet.ledger); setServerInventory(inventory.items);
+    const user = currentAccountId.current;
+    if (!user || signal?.aborted) return;
+    const request = ++assetSequence.current;
+    const current = () => !signal?.aborted && currentAccountId.current === user && request === assetSequence.current;
+    try {
+      const timeout = AbortSignal.timeout(12000);
+      const options = { signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
+      const [walletResponse, inventoryResponse] = await Promise.all([
+        apiFetch('/api/wallet', options), apiFetch('/api/inventory', options),
+      ]);
+      if (!walletResponse.ok || !inventoryResponse.ok) throw new Error('账户资产暂不可用');
+      const wallet = await walletResponse.json() as { wallets: Array<{ currency: string; balance: number }>; ledger: typeof serverLedger };
+      const inventory = await inventoryResponse.json() as { items: typeof serverInventory };
+      const balance = wallet.wallets.find(item => item.currency === 'learning-coin')?.balance ?? 0;
+      if (!Number.isSafeInteger(balance) || balance < 0 || !Array.isArray(wallet.ledger) || !Array.isArray(inventory.items))
+        throw new Error('资产数据无法核对');
+      if (!current()) return;
+      setServerWallet(balance);
+      setServerLedger(wallet.ledger);
+      setServerInventory(inventory.items);
+      setAssetsPending(false);
+    } catch {
+      if (current()) setAssetsPending(true);
+    }
   };
 
   useEffect(() => {
     if (!authLoaded || (connection.accounts && (!accountUser || scopedUserId !== accountUser.id))) return;
     if (accountUser) {
+      const archive = serverArchive.current;
+      if (!serverHydrated.current || !archive || archive.userId !== accountUser.id ||
+          archive.lifecycleStatus !== 'active' || archive.conflicted || archive.confirmed === state) return;
       const cached = saveStateSafely(state);
-      try { if (serverArchive.current && serverHydrated.current && !serverArchive.current.conflicted) savePendingDraft({ userId: accountUser.id, seasonId: serverArchive.current.id, revision: serverArchive.current.revision, state, updatedAt: new Date().toISOString() }); }
+      try { savePendingDraft({ userId: accountUser.id, seasonId: archive.id, revision: archive.revision, state, updatedAt: new Date().toISOString() }); }
       catch { setSaveError('本机草稿缓存不可用，请保持页面打开并重试服务器保存'); }
       if (!cached.ok) setSaveError(`本机辅助缓存失败：${cached.error}`); return;
     }
     if (loaded.warning && !allowOverwrite && !accountUser) return;
     const result = saveStateSafely(state);
     if (!result.ok) setSaveError(`自动保存失败：${result.error}`);
-    else if (!loaded.warning) setSaveError('');
+    else if (!loaded.warning || allowOverwrite) setSaveError('');
   }, [state, allowOverwrite, loaded.warning, authLoaded, connection.accounts, accountUser, scopedUserId]);
   useEffect(() => {
-    let cancelled = false;
-    void fetch('/api/status').then(response => response.ok ? response.json() : null).then(data => {
-      if (cancelled) return;
-      const status = (data ?? { configured: false, model: 'deepseek-flash' }) as Connection;
-      setConnection(status);
-      if (!status.accounts) { setAuthLoaded(true); return; }
-      return fetch('/api/auth/me', { credentials: 'same-origin' }).then(response => response.ok ? response.json() : Promise.reject(new Error('账号状态检查失败'))).then(payload => {
-        if (!cancelled) { setAccountUser(payload.user ?? null); setAuthLoaded(true); }
-      });
-    }).catch(() => { if (!cancelled) { setConnection({ configured: false, model: 'deepseek-flash' }); setAuthLoaded(true); } });
-    return () => { cancelled = true; };
-  }, []);
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+    const detect = async () => {
+      try {
+        const status = await detectService(signal);
+        let user: AccountUser | null = null;
+        if (status.accounts) {
+          const response = await apiFetch('/api/auth/me', { signal, cache: 'no-store' });
+          if (!response.ok) throw new Error('会话恢复失败');
+          const payload = await response.json();
+          if (payload?.user !== null && !isAccountUser(payload?.user)) throw new Error('会话响应无法核对');
+          user = payload.user;
+        }
+        signal.throwIfAborted();
+        setConnection(status);
+        setAccountUser(user);
+        setAuthLoaded(true);
+      } catch {
+        if (!controller.signal.aborted) setServiceFailed(true);
+      }
+    };
+    void detect();
+    return () => controller.abort();
+  }, [serviceAttempt]);
   useEffect(() => {
+    assetSequence.current += 1;
+    setAssetsPending(false);
     if (!accountUser) { archiveRequest.current?.abort(); serverArchive.current = null; serverHydrated.current = false; setSavedGenerationDrafts([]); setPendingDraftId(undefined); setScopedUserId(undefined); setStorageScope(); return; }
     const controller = new AbortController(); archiveRequest.current?.abort(); archiveRequest.current = controller;
     seasonSwitchSequence.current += 1; seasonSelectionQueue.current = Promise.resolve(); seasonSelectionRevisionRef.current = 0; setSeasonSelectionRevision(0);
@@ -253,10 +405,11 @@ function App() {
     setStorageScope(accountUser.id);
     const restore = async () => {
       try {
-        const response = await apiFetch('/api/seasons', { signal: controller.signal });
+        const response = await apiFetch('/api/seasons', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]), cache: 'no-store' });
         if (!response.ok) throw new Error('服务器档案读取失败');
         const payload = await response.json() as { seasons?: Array<{ id: string; revision: number; title: string; state: LearningState; createdAt?:string; updatedAt?:string; lifecycleStatus?:'active'|'paused'|'archived' }>; currentSeasonId?:string|null; selectionRevision?:number };
         if (controller.signal.aborted) return;
+        if (!validSeasonList(payload)) throw new Error('赛季列表不完整，未新建或改写档案');
         let season = payload.seasons?.find(item=>item.id===payload.currentSeasonId&&item.lifecycleStatus!=='archived');
         if (!season && payload.seasons?.length) {
           setServerSeasons(payload.seasons); setCurrentSeasonId(''); seasonSelectionRevisionRef.current = payload.selectionRevision ?? 0; setSeasonSelectionRevision(seasonSelectionRevisionRef.current);
@@ -280,25 +433,17 @@ function App() {
         setServerSeasons(payload.seasons?.length ? payload.seasons : [season]);
         setCurrentSeasonId(season.id); seasonSelectionRevisionRef.current=payload.selectionRevision??0; setSeasonSelectionRevision(seasonSelectionRevisionRef.current);
         try {
-          const draftResponse = await apiFetch('/api/generation-drafts', { signal: controller.signal });
+          const draftResponse = await apiFetch('/api/generation-drafts', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]) });
           if (draftResponse.ok) {
             const draftPayload = await draftResponse.json() as { drafts: SavedGenerationDraft[] };
             if (!controller.signal.aborted) setSavedGenerationDrafts(draftPayload.drafts.filter(draft => draft.status !== 'activated'));
           } else if (!controller.signal.aborted) setGenerationMessage('服务器生成草稿暂不可读取；已登录状态和学习赛季已正常恢复。');
         } catch { if (!controller.signal.aborted) setGenerationMessage('服务器生成草稿暂不可读取；可稍后重试，学习赛季已正常恢复。'); }
-        await refreshServerRewards(controller.signal);
+        void refreshServerRewards(controller.signal);
         if (controller.signal.aborted) return;
-        const pending = readPendingDraft(accountUser.id, season.id);
-        let restored = season.state; let conflicted = false;
-        if (pending) {
-          restored = importState(JSON.stringify(pending.state));
-          conflicted = pending.revision !== season.revision;
-          if (JSON.stringify(restored) === JSON.stringify(season.state)) { clearPendingDraft(accountUser.id, season.id, pending.state); restored = season.state; conflicted = false; }
-        }
-        serverArchive.current = { id: season.id, revision: season.revision, userId: accountUser.id, conflicted, lifecycleStatus: season.lifecycleStatus ?? 'active' };
-        setState(restored); setSelectedTaskId(restored.lastTaskId ?? restored.campaign.stages[0]?.tasks[0]?.id ?? '');
-        setSelectedStage(0); if (!pathTab(window.location.pathname)) setTab('missions'); else setTab(pathTab(window.location.pathname)!); serverHydrated.current = true;
-        setSaveError(conflicted ? '服务器已有较新版本，已恢复本机未发送草稿；请导出草稿或明确选择服务器版本，当前不会覆盖服务器。' : ''); setSyncStatus(conflicted ? 'conflict' : pending ? 'saving' : 'saved'); setScopedUserId(accountUser.id);
+        restoreServerSeason(accountUser.id, season);
+        setTab(pathTab(window.location.pathname) ?? 'missions');
+        setScopedUserId(accountUser.id);
       } catch (error) {
         if (controller.signal.aborted) return;
         setSaveError(`服务器档案尚未同步：${error instanceof Error ? error.message : '连接失败'}。请检查连接后重试。`);
@@ -309,10 +454,22 @@ function App() {
   }, [accountUser?.id]);
   useEffect(() => {
     const current = serverArchive.current;
-    if (!accountUser || !serverHydrated.current || !current || current.userId !== accountUser.id || current.lifecycleStatus === 'paused' || current.lifecycleStatus === 'archived') return;
+    if (!accountUser || !serverHydrated.current || !current || current.userId !== accountUser.id) return;
+    const canSave = () => serverArchive.current === current && current.lifecycleStatus === 'active' && !current.conflicted &&
+      current.failedSnapshot !== state && current.confirmed !== state && currentState.current === state;
+    if (!canSave()) return;
+    setSyncStatus('saving');
     const timer = window.setTimeout(() => {
-      void putServerArchive(state).then(() => { if (serverArchive.current === current) setSaveError(''); })
-        .catch(error => { if (serverArchive.current === current && !(error instanceof DOMException && error.name === 'AbortError')) setSaveError(`尚未同步到服务器：${error instanceof Error ? error.message : '网络错误'}。本机缓存仍保留。`); });
+      if (!canSave()) return;
+      void queueServerRequest(async archive => {
+        if (!canSave()) return;
+        await writeServerArchive(archive, state);
+        if (serverArchive.current === current) setSaveError('');
+      }).catch(error => {
+        if (serverArchive.current !== current || (error instanceof DOMException && error.name === 'AbortError')) return;
+        setSyncStatus(current.conflicted ? 'conflict' : 'error');
+        setSaveError(`尚未同步到服务器：${error instanceof Error ? error.message : '网络错误'}。请保留本机草稿。`);
+      });
     }, 350);
     return () => window.clearTimeout(timer);
   }, [state, accountUser?.id]);
@@ -327,23 +484,258 @@ function App() {
     return () => window.clearInterval(handle);
   }, [startedAt]);
   useEffect(() => { setNote(state.notes?.[task?.id ?? ''] ?? ''); }, [task?.id, state.notes]);
-  useEffect(() => { setReviewRating(3); setReviewAnswer(''); setReviewHintUsed(false); setReviewRevealed(false); }, [campaign.id, selectedReviewTaskId]);
+  const resetReview = useCallback((target?: ReviewCard) => {
+    setSelectedReview(target);
+    setDraftOutdated(false);
+    setReviewStorageMessage('');
+    setReviewRating(3);
+    setReviewAnswer('');
+    setReviewHintUsed(false);
+    setReviewRevealed(false);
+    setPendingReview(null);
+    setReviewWarning('');
+    setCheckingReview(false);
+  }, []);
+  useEffect(() => {
+    // A peer retired the selected card. Never carry a rating to its successor.
+    // A non-empty answer remains attached to the original, copyable question.
+    if (selectedReview && !selectedDue && !reviewAnswer && !pendingReview && !reviewSending && !checkingReview) resetReview();
+  }, [selectedReview, selectedDue, reviewAnswer, pendingReview, reviewSending, checkingReview, resetReview]);
+  const reviewOrigin = serverArchive.current;
+  const reviewScope = useMemo<ReviewScope | null>(() => {
+    if (!authLoaded) return null;
+    if (!connection.accounts) return { userId: null, seasonId: null, campaignId: campaign.id };
+    if (!reviewOrigin || !accountUser || scopedUserId !== accountUser.id || reviewOrigin.userId !== accountUser.id ||
+        reviewOrigin.id !== currentSeasonId) return null;
+    return { userId: accountUser.id, seasonId: currentSeasonId, campaignId: campaign.id };
+  }, [authLoaded, connection.accounts, accountUser?.id, scopedUserId, currentSeasonId, campaign.id, reviewOrigin]);
+
+  useEffect(() => {
+    setResumeError(false);
+    if (!reviewOrigin || !accountUser || scopedUserId !== accountUser.id || reviewOrigin.userId !== accountUser.id ||
+        currentSeasonId !== reviewOrigin.id || syncStatus !== 'saved' || busy || checkingReview || reviewSending || pendingReview) return;
+    const origin = reviewOrigin;
+    const controller = new AbortController();
+    let hidden = document.visibilityState === 'hidden';
+    let timer: number | undefined;
+    let reading = false;
+    let requestedWhileReading = false;
+
+    async function checkForUpdates() {
+      if (controller.signal.aborted || !navigator.onLine || document.visibilityState !== 'visible') return;
+      if (reading) {
+        requestedWhileReading = true;
+        return;
+      }
+      const queue = archiveWriteQueue.current;
+      const sequence = seasonSwitchSequence.current;
+      const revision = origin.revision;
+      const current = () => !controller.signal.aborted && serverArchive.current === origin &&
+        currentAccountId.current === origin.userId && seasonSwitchSequence.current === sequence &&
+        archiveWriteQueue.current === queue && !settlementInFlight.current && !origin.conflicted &&
+        !origin.failedSnapshot && origin.revision === revision && currentState.current === origin.confirmed;
+      const hasDraft = () => readPendingDraft(origin.userId, origin.id) || readPendingReview(origin.userId, origin.id);
+      reading = true;
+      try {
+        if (!current() || hasDraft()) return;
+        const response = await apiFetch('/api/seasons/' + origin.id + '?knownRevision=' + revision, {
+          cache: 'no-store', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
+        });
+        if (!current()) return;
+        if (response.status === 204) { setResumeError(false); return; }
+        if (!response.ok) throw new Error('服务器档案暂不可用');
+        const { season } = await response.json() as { season: ServerSeason };
+        if (!current() || hasDraft()) return;
+        assertServerSeason(season, origin.id, revision);
+        if (season.state.campaign.id !== origin.confirmed.campaign.id) throw new Error('课程不匹配');
+        setResumeError(false);
+        if (season.revision === revision) return; // Older servers return the entire archive.
+
+        // Keep the same review scope. Text typed or locked during the GET stays
+        // bound to its original question, schedule and historical attempt count.
+        origin.revision = season.revision;
+        origin.confirmed = season.state;
+        origin.lifecycleStatus = season.lifecycleStatus;
+        currentState.current = season.state;
+        setState(season.state);
+        setServerSeasons(previous => previous.map(item => item.id === origin.id ? { ...item, ...season } : item));
+        void refreshServerRewards(controller.signal);
+      } catch {
+        if (current()) setResumeError(true);
+      } finally {
+        reading = false;
+        // A second return may follow a server change that the first GET missed.
+        if (requestedWhileReading && !controller.signal.aborted) {
+          requestedWhileReading = false;
+          schedule();
+        }
+      }
+    }
+
+    function schedule() {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void checkForUpdates(), 120);
+    }
+    function visibility() {
+      if (document.visibilityState === 'hidden') {
+        hidden = true;
+        window.clearTimeout(timer);
+      } else if (hidden && document.visibilityState === 'visible') {
+        hidden = false;
+        schedule();
+      }
+    }
+    function pageShown(event: PageTransitionEvent) { if (event.persisted) schedule(); }
+    retryResume.current = schedule;
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('pageshow', pageShown);
+    window.addEventListener('online', schedule);
+    return () => {
+      retryResume.current = null;
+      window.clearTimeout(timer);
+      controller.abort();
+      document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('pageshow', pageShown);
+      window.removeEventListener('online', schedule);
+    };
+  }, [reviewOrigin, accountUser, scopedUserId, currentSeasonId, syncStatus, busy, checkingReview, reviewSending, pendingReview]);
+
+  const releaseReviewDraft = useCallback(() => {
+    const observed = draftRef.current;
+    if (!observed) return;
+    replaceReviewDraft(observed, observed, null);
+    draftRef.current = null;
+  }, []);
+
+  function editReview(change: Partial<Pick<ReviewDraft, 'answer' | 'rating' | 'revealed' | 'hintUsed'>>) {
+    if (pendingReview || checkingReview || reviewSending || readOnly || !activeReview || !reviewScope) return;
+    if (change.answer !== undefined && reviewRevealed) return;
+    const draft: ReviewDraft = {
+      ...reviewScope, taskId: activeReview.taskId, dueAt: activeReview.dueAt, historyCount: activeReview.history.length,
+      answer: reviewAnswer, revealed: reviewRevealed, hintUsed: reviewHintUsed, rating: reviewRating, ...change,
+    };
+    // A rating before typing and an empty edit still belong to the chosen card.
+    // Only clearing the text in session storage must not change the question.
+    setSelectedReview(activeReview);
+    setReviewAnswer(draft.answer);
+    setReviewRevealed(draft.revealed);
+    setReviewHintUsed(draft.hintUsed);
+    setReviewRating(draft.rating);
+    try {
+      // Persist in the input event, before pagehide or a mobile background suspension.
+      const next = draft.answer.length ? draft : null;
+      replaceReviewDraft(reviewScope, draftRef.current, next);
+      draftRef.current = next;
+      setReviewStorageMessage(next ? '草稿暂存在当前标签页，尚未提交。' : '');
+    } catch {
+      setReviewStorageMessage('无法暂存最新回答。刷新或离开前请先复制。');
+    }
+  }
+
+  useEffect(() => {
+    resetReview();
+    draftRef.current = null;
+    if (!reviewScope) return;
+    let saved: PendingReview | null = null;
+    if (reviewScope.userId && reviewScope.seasonId) {
+      try { saved = readPendingReview(reviewScope.userId, reviewScope.seasonId); }
+      catch {
+        setReviewWarning('本机待确认记录不可读。请保留原档案，恢复存储后再试。');
+        return;
+      }
+    }
+    try {
+      const draft = readReviewDraft(reviewScope);
+      if (draft && !saved) {
+        draftRef.current = draft;
+        const card = currentState.current.reviews.find(item => item.taskId === draft.taskId && item.dueAt === draft.dueAt &&
+          item.history.length === draft.historyCount && Date.parse(item.dueAt) <= Date.now());
+        setSelectedReview(card);
+        setDraftOutdated(!card);
+        setReviewAnswer(draft.answer);
+        setReviewRevealed(draft.revealed);
+        setReviewHintUsed(draft.hintUsed);
+        setReviewRating(draft.rating);
+        setReviewStorageMessage('已恢复当前标签页的草稿，尚未提交。');
+      } else if (draft && saved && saved.intent.taskId === draft.taskId &&
+          saved.intent.expectedDueAt === draft.dueAt && saved.intent.expectedHistoryCount === draft.historyCount &&
+          saved.intent.answer === draft.answer.trim() && saved.intent.rating === draft.rating && saved.intent.hintUsed === draft.hintUsed) {
+        // A crash can occur after writing the durable intent and before clearing this copy.
+        replaceReviewDraft(reviewScope, draft, null);
+      }
+    } catch {
+      setReviewStorageMessage('无法核对标签页草稿。刷新或离开前请先复制当前回答。');
+    }
+    if (!saved || !reviewOrigin) return;
+    const controller = new AbortController();
+    const current = () => !controller.signal.aborted && serverArchive.current === reviewOrigin;
+    const restoredReview = saved;
+    const { operationId, intent, userId, seasonId } = restoredReview;
+    setPendingReview(saved);
+    setReviewAnswer(intent.answer);
+    setReviewRevealed(true);
+    setReviewHintUsed(intent.hintUsed);
+    setReviewRating(intent.rating);
+    setCheckingReview(true);
+    const checkReceipt = async () => {
+      try {
+        const response = await apiFetch(`/api/seasons/${seasonId}/reviews/receipts/${operationId}`,
+          { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]), cache: 'no-store' });
+        if (!current()) return;
+        if (response.status === 404) {
+          const original = reviewOrigin.confirmed.reviews.find(item => item.taskId === intent.taskId);
+          setReviewWarning(original?.dueAt === intent.expectedDueAt && original.history.length === intent.expectedHistoryCount
+            ? '上次复习未查到回执，已保留原答案。可以用同一操作号重试。'
+            : '未查到这次操作的回执，原答案仍保留。');
+          return;
+        }
+        if (!response.ok) throw new Error();
+        const { receipt } = await response.json();
+        if (!current()) return;
+        if (!matchesReviewReceipt(restoredReview, receipt, reviewOrigin.confirmed.reviews, reviewOrigin.revision)) throw new Error();
+        clearPendingReview(userId, seasonId, operationId);
+        resetReview();
+        flash({ title: '已核对上次复习', body: '该次回答已保存，无需再次提交。', tone: 'success' });
+      } catch {
+        if (current()) setReviewWarning('暂时无法核对上次复习。请保留原答案，重新载入或用同一操作号重试。');
+      } finally {
+        if (current()) setCheckingReview(false);
+      }
+    };
+    void checkReceipt();
+    return () => controller.abort();
+  }, [reviewScope, reviewOrigin, resetReview, flash]);
+  const abandonChangedReview = () => {
+    if (reviewSending || checkingReview) return;
+    try { releaseReviewDraft(); }
+    catch { setReviewWarning('无法清除标签页草稿，回答仍保留。'); return; }
+    if (pendingReview) {
+      try { clearPendingReview(pendingReview.userId, pendingReview.seasonId, pendingReview.operationId); }
+      catch { setReviewWarning('未能清除本机记录，回答仍保留。'); return; }
+    }
+    resetReview();
+  };
+
   useEffect(() => { const index = campaign.stages.findIndex(stage => stage.tasks.some(item => item.id === selectedTaskId)); if (index >= 0) setSelectedStage(index); }, [campaign.id, selectedTaskId]);
   useEffect(() => {
-    if (state.schedules?.[localDate]) return;
+    if (!authLoaded || connection.accounts || state.schedules?.[localDate]) return;
     const schedule = buildDailySchedule(campaign, state.progress, state.reviews, localDate, scheduleAdjustment);
-    setState(previous => previous.schedules?.[localDate] ? previous : { ...previous, schedules: { ...(previous.schedules ?? {}), [localDate]: schedule } });
-  }, [campaign.id, localDate]);
+    update(previous => previous.schedules?.[localDate] ? previous : { ...previous, schedules: { ...(previous.schedules ?? {}), [localDate]: schedule } });
+  }, [campaign.id, localDate, authLoaded, connection.accounts]);
 
   const beginTask = async (nextTask: Task, options: { diagnostic?: boolean } = {}) => {
-    if (accountUser && (!serverArchive.current || serverArchive.current.lifecycleStatus === 'paused' || serverArchive.current.lifecycleStatus === 'archived')) {
-      setSelectedTaskId(nextTask.id); setTab('workspace'); setSaveError('赛季暂停或归档后仅可预览。请在个人主页恢复赛季后继续学习。'); return;
+    if (readOnly) {
+      setSelectedTaskId(nextTask.id);
+      setTab('workspace');
+      if (!serverArchive.current?.conflicted)
+        flash({ title: '此赛季仅可预览', body: '请在个人主页恢复赛季后继续学习。', tone: 'warning' });
+      return;
     }
     const unlocked = isTaskUnlocked(campaign, state.progress, nextTask.id);
     if (!options.diagnostic) setDiagnosticMode(false);
     setSelectedTaskId(nextTask.id);
     setAdaptation(null);
-    setState(previous => {
+    update(previous => {
       const entered = state.progress[nextTask.id]?.status === 'completed' || !unlocked ? previous : activateTask(previous, nextTask.id);
       return { ...entered, lastTaskId: nextTask.id };
     });
@@ -356,7 +748,7 @@ function App() {
       try {
         const response = await apiFetch('/api/lesson', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ campaignContext: { goal: campaign.goal, level: campaign.level, prerequisites: campaign.prerequisites, desiredArtifact: campaign.desiredArtifact, sourceMaterial: campaign.sourceMaterial }, task: nextTask, taskId: nextTask.id, language: campaign.language ?? 'mixed', revision: (state.contentHistory?.[nextTask.id]?.length ?? 0) + 1, ...(apiKey ? { apiKey } : {}), model }), signal: controller.signal });
         const payload = await response.json(); if (!response.ok) throw new Error(payload.error ?? '课程内容生成失败');
-        setState(previous => previous.campaign.id === campaign.id ? cacheLesson(previous, nextTask.id, payload.lesson, false) : previous);
+        update(previous => previous.campaign.id === campaign.id ? cacheLesson(previous, nextTask.id, payload.lesson, false) : previous);
       } catch (error) { if(!(error instanceof DOMException&&error.name==='AbortError'))setLessonError(error instanceof Error ? error.message : '内容生成失败，可重试或继续看任务概要。'); }
       finally { activeRequest.current=null; setBusy(null); }
     }
@@ -379,7 +771,7 @@ function App() {
         const payload = await response.json(); if (!response.ok) throw new Error(payload.error ?? payload.code ?? '新赛季创建失败');
         const season = payload.season as { id: string; revision: number; title: string; state: LearningState };
         seasonSelectionRevisionRef.current = Number(payload.selectionRevision ?? seasonSelectionRevisionRef.current); setSeasonSelectionRevision(seasonSelectionRevisionRef.current); setCurrentSeasonId(season.id);
-        serverArchive.current = { id: season.id, revision: season.revision, userId: accountUser.id }; serverHydrated.current = true;
+        serverArchive.current = { id: season.id, revision: season.revision, userId: accountUser.id, confirmed: season.state, lifecycleStatus: 'active' }; serverHydrated.current = true; setSyncStatus('saved');
         setServerSeasons(previous => [season, ...previous.filter(item => item.id !== season.id)]); setState(season.state); setSelectedStage(0); setSelectedTaskId(season.state.campaign.stages[0].tasks[0].id);
         setGoalOpen(false); setSettingsOpen(false); setPendingCampaign(null); setPendingDraftId(undefined); setGenerationDraft(null); setSavedGenerationDrafts(previous => previous.filter(item => item.id !== pendingDraftId)); setStartedAt(null); setSeconds(0); setTab('missions'); setSelectedChainId('');
         flash({ title: '独立学习赛季已部署', body: `${season.state.campaign.title} 已保存到你的服务器档案。`, tone: 'success' });
@@ -401,6 +793,7 @@ function App() {
       const response = await apiFetch(`/api/seasons/${id}`);
       if (!response.ok) throw new Error('无法读取该学习赛季');
       const season = (await response.json() as { season: { id: string; revision: number; state: LearningState; lifecycleStatus?:'active'|'paused'|'archived' } }).season;
+      assertServerSeason(season, id);
       if(season.lifecycleStatus==='archived') throw new Error('该赛季已归档，只能在主页查看');
       if(sequence!==seasonSwitchSequence.current) return false;
       const select=async()=>{
@@ -413,13 +806,11 @@ function App() {
       const pending=seasonSelectionQueue.current.then(select); seasonSelectionQueue.current=pending.then(()=>undefined,()=>undefined); await pending;
       if(sequence!==seasonSwitchSequence.current) return false;
       archiveRequest.current?.abort(); activeRequest.current?.abort(); controller = new AbortController(); archiveRequest.current = controller;
-      const draft=readPendingDraft(accountUser.id,season.id);
-      const restored=draft?.state??season.state;
-      const conflicted=!!draft&&draft.revision!==season.revision&&JSON.stringify(restored)!==JSON.stringify(season.state);
-      serverArchive.current = { id: season.id, revision: season.revision, userId: accountUser.id, lifecycleStatus: season.lifecycleStatus ?? 'active', conflicted }; serverHydrated.current = true;
-      setCurrentSeasonId(id); setServerSeasons(prev=>prev.map(item=>item.id===id?{...item,...season}:item));
-      currentState.current = restored; setState(restored); setSelectedTaskId(restored.lastTaskId ?? restored.campaign.stages[0]?.tasks[0]?.id ?? ''); setSelectedStage(0); setTab('missions');
-      setHintLevels({}); setDiagnosticMode(false); setAdaptation(null); setSaveError(conflicted?'该赛季保留着本机草稿，但服务器版本已更新；请导出草稿或加载服务器版本。':''); setSyncStatus(conflicted?'conflict':draft?'saving':'saved');
+      restoreServerSeason(accountUser.id, season);
+      setCurrentSeasonId(id);
+      setServerSeasons(previous => previous.map(item => item.id === id ? { ...item, ...season } : item));
+      setTab('missions');
+      setHintLevels({}); setDiagnosticMode(false); setAdaptation(null);
       return true;
     } catch (error) { if (!controller?.signal.aborted && sequence===seasonSwitchSequence.current) setSaveError(`赛季切换失败：${error instanceof Error ? error.message : '网络错误'}；当前内容仍保留。`); return false; }
   };
@@ -428,19 +819,21 @@ function App() {
     const archive = serverArchive.current;
     if (!accountUser || !archive) return;
     if (choice === 'retry') {
-      try { archive.conflicted = false; await putServerArchive(currentState.current); setSaveError(''); }
+      try { await putServerArchive(currentState.current); if (serverArchive.current === archive) setSaveError(''); }
       catch (error) { setSaveError(`重试未成功，草稿仍保留：${error instanceof Error ? error.message : '网络错误'}`); }
       return;
     }
     try {
-      const response = await apiFetch(`/api/seasons/${archive.id}`);
+      const observed = readPendingDraft(accountUser.id, archive.id);
+      const response = await apiFetch(`/api/seasons/${archive.id}`, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
       if (!response.ok) throw new Error('读取服务器版本失败');
-      const season = (await response.json() as { season: { id: string; revision: number; state: LearningState } }).season;
-      serverArchive.current = { id: season.id, revision: season.revision, userId: accountUser.id };
-      discardPendingDraft(accountUser.id, season.id);
-      setState(season.state); setSelectedTaskId(season.state.lastTaskId ?? season.state.campaign.stages[0]?.tasks[0]?.id ?? '');
-      setSaveError(''); setSyncStatus('saved');
-    } catch (error) { setSaveError(`服务器版本未载入，草稿仍保留：${error instanceof Error ? error.message : '网络错误'}`); }
+      const season = (await response.json() as { season: { id: string; revision: number; state: LearningState; lifecycleStatus?: 'active'|'paused'|'archived' } }).season;
+      if (serverArchive.current !== archive || currentAccountId.current !== archive.userId) return;
+      assertServerSeason(season, archive.id, archive.revision);
+      if (season.state.campaign.id !== archive.confirmed.campaign.id) throw new Error('课程不匹配');
+      discardPendingDraft(accountUser.id, season.id, observed);
+      restoreServerSeason(accountUser.id, season);
+    } catch (error) { if (serverArchive.current === archive) setSaveError(`服务器版本未载入，草稿仍保留：${error instanceof Error ? error.message : '网络错误'}`); }
   };
 
   const importLegacyArchives = async () => {
@@ -452,10 +845,10 @@ function App() {
       const payload = await list.json() as { seasons: Array<{ id: string; revision: number; title: string; state: LearningState }> };
       if (!payload.seasons.length) throw new Error('服务器未返回可核对的赛季');
         setServerSeasons(payload.seasons); const season = payload.seasons[0];
-      serverArchive.current = { id: season.id, revision: season.revision, userId: accountUser!.id }; serverHydrated.current = true;
+      serverArchive.current = { id: season.id, revision: season.revision, userId: accountUser!.id, confirmed: season.state, lifecycleStatus: 'active' }; serverHydrated.current = true; setCurrentSeasonId(season.id); setSyncStatus('saved');
       setState(season.state); setSelectedTaskId(season.state.lastTaskId ?? season.state.campaign.stages[0]?.tasks[0]?.id ?? '');
       setSelectedStage(0); setLegacyImportPending(null); setSaveError(''); setScopedUserId(accountUser!.id);
-      await refreshServerRewards();
+      void refreshServerRewards();
       flash({ title: result.duplicate ? '旧档案已迁移过' : '旧档案迁移并核对完成', body: `${payload.seasons.length} 个赛季已在服务器恢复；历史成果保留为自行完成，旧币、道具及 AI 标记未被采信。浏览器原档案仍保留。`, tone: 'success' });
     } catch (error) { setSaveError(`旧档迁移未完成，原档案仍保留：${error instanceof Error ? error.message : '请重试'}`); }
   };
@@ -467,9 +860,9 @@ function App() {
       const payload = await response.json(); if (!response.ok) throw new Error(payload.error ?? '创建新赛季失败');
       const season = payload.season as { id: string; revision: number; title: string; state: LearningState };
       seasonSelectionRevisionRef.current = Number(payload.selectionRevision ?? seasonSelectionRevisionRef.current); setSeasonSelectionRevision(seasonSelectionRevisionRef.current); setCurrentSeasonId(season.id);
-      serverArchive.current = { id: season.id, revision: season.revision, userId: accountUser.id }; serverHydrated.current = true;
+      serverArchive.current = { id: season.id, revision: season.revision, userId: accountUser.id, confirmed: season.state, lifecycleStatus: 'active' }; serverHydrated.current = true; setSyncStatus('saved');
       setServerSeasons([season]); setState(season.state); setSelectedTaskId(season.state.campaign.stages[0].tasks[0].id); setSelectedStage(0);
-      setLegacyImportPending(null); setSaveError(''); setScopedUserId(accountUser.id); await refreshServerRewards();
+      setLegacyImportPending(null); setSaveError(''); setScopedUserId(accountUser.id); void refreshServerRewards();
     } catch (error) { setSaveError(`新赛季未创建，旧档案仍保留：${error instanceof Error ? error.message : '请求失败'}`); }
   };
 
@@ -619,6 +1012,7 @@ function App() {
   const loadNumpyBlueprint = () => { setPendingCampaign(NUMPY_DEMO_CAMPAIGN); setGoalOpen(true); setGoal(NUMPY_DEMO_CAMPAIGN.goal); setLevel(NUMPY_DEMO_CAMPAIGN.level); setDays(NUMPY_DEMO_CAMPAIGN.days); setDailyMinutes(NUMPY_DEMO_CAMPAIGN.dailyMinutes); setReward(NUMPY_DEMO_CAMPAIGN.ultimateReward); };
 
   const adjustToday = (adjustment: 'half' | 'more' | 'skip-known' | 'too-hard') => {
+    if (readOnly) return;
     setScheduleAdjustment(adjustment); setScheduleError('');
     if (adjustment === 'skip-known') {
       flash({ title: '先做一个简短诊断', body: '写下当前任务的闭卷预测，再对照验收线索判断是否掌握。诊断不会绕过课程前置或自动发放奖励。', tone: 'warning' });
@@ -631,19 +1025,21 @@ function App() {
     }
     try {
       const schedule = buildDailySchedule(campaign, state.progress, state.reviews, localDate, adjustment);
-      setState(previous => ({ ...previous, schedules: { ...(previous.schedules ?? {}), [localDate]: { ...schedule, revision: (previous.schedules?.[localDate]?.revision ?? 0) + 1 } }, dailyAdjustments: { ...(previous.dailyAdjustments ?? {}), [localDate]: adjustment } }));
+      update(previous => ({ ...previous, schedules: { ...(previous.schedules ?? {}), [localDate]: { ...schedule, revision: (previous.schedules?.[localDate]?.revision ?? 0) + 1 } }, dailyAdjustments: { ...(previous.dailyAdjustments ?? {}), [localDate]: adjustment } }));
     } catch (error) { setScheduleError(error instanceof Error ? error.message : '今天的节目表调整失败'); }
   };
   const scheduleVideo = (video: VerifiedVideo, replace = false) => {
+    if (readOnly) return;
     try {
       const next = addVideoToSchedule(currentState.current, localDate, task.id, video, replace);
       if (next === currentState.current) return;
-      setState(next);
+      update(next);
       flash({ title: replace ? '视频已替换本任务讲解' : '视频已加入今日节目表', body: `${Math.ceil(video.durationSeconds / 60)} 分钟计入全天总预算；观看后仍需完成主动回忆或独立练习。`, tone: 'success' });
     } catch (error) { flash({ title: '没有加入视频', body: error instanceof Error ? error.message : '视频与今日预算不匹配。', tone: 'warning' }); }
   };
 
   const requestAiSchedule = async () => {
+    if (readOnly) return;
     if (!connection.configured && !apiKey) { setScheduleError('需要 DeepSeek API Key；当前先使用按预算本地编排的节目表。'); return; }
     if (busy) return;
     setBusy('schedule'); setScheduleError(''); const controller = new AbortController(); activeRequest.current = controller;
@@ -656,25 +1052,27 @@ function App() {
       const payload = await response.json(); if (!response.ok) throw new Error(payload.error ?? 'AI 节目表生成失败');
       const schedule = payload.schedule;
       if (schedule.totalMinutes > budgetMinutes || schedule.items.some((item: { kind: string }) => item.kind === 'video')) throw new Error('AI 节目表超出预算或包含未经检索核验的视频，请保留本地节目表');
-      setState(previous => ({ ...previous, schedules: { ...(previous.schedules ?? {}), [localDate]: schedule } }));
+      update(previous => ({ ...previous, schedules: { ...(previous.schedules ?? {}), [localDate]: schedule } }));
     } catch (error) { if (!(error instanceof DOMException && error.name === 'AbortError')) setScheduleError(error instanceof Error ? error.message : 'AI 编排失败；仍可用本地节目表。'); }
     finally { activeRequest.current = null; setBusy(null); }
   };
 
   const selfEvaluate = () => {
+    if (readOnly) return;
     if (!task || !taskProgress || taskProgress.evidence.trim().length < 20) {
       flash({ title: '还没到撤离条件', body: '先提交至少 20 个字的过程、答案或作品路径，说明你做了什么、结果如何。', tone: 'warning' }); return;
     }
     update(markSelfChecked(state, task.id));
-    setState(previous => recordAttempt(previous, task.id, { answer: taskProgress.evidence, hintLevelsUsed: hintLevels[task.id] ?? 0, verification: 'self', passed: false, errorType: hintLevels[task.id] ? 'hint-dependence' : 'none', feedback: '记录为自行完成；这不是 AI 掌握度评分。' }));
+    update(previous => recordAttempt(previous, task.id, { answer: taskProgress.evidence, hintLevelsUsed: hintLevels[task.id] ?? 0, verification: 'self', passed: false, errorType: hintLevels[task.id] ? 'hint-dependence' : 'none', feedback: '记录为自行完成；这不是 AI 掌握度评分。' }));
     flash({ title: '自我检查已记录', body: '这只是自行完成记录，不会显示成 100 分掌握；需要时可以再请求 AI 核验。', tone: 'success' });
   };
 
   const evaluateWithAI = async () => {
+    if (readOnly) return;
     if (!task || !taskProgress || taskProgress.evidence.trim().length < 20) {
       flash({ title: '请先提交可供核验的情报', body: '写下至少 20 个字的答案或作品记录，AI 会依据课程验收标准核对。', tone: 'warning' }); return;
     }
-    const targetTask = task; const targetId = task.id; const originalEvidence = taskProgress.evidence; const supplementalEvidence = taskProgress.supplementalEvidence ?? ''; const evidence = supplementalEvidence.trim() ? `${originalEvidence}\n\n补充证据：\n${supplementalEvidence}` : originalEvidence; const submitted = structuredClone(currentState.current); const archiveAtStart = serverArchive.current; setBusy('evaluate'); const controller = new AbortController(); activeRequest.current = controller;
+    const targetTask = task; const targetId = task.id; const originalEvidence = taskProgress.evidence; const supplementalEvidence = taskProgress.supplementalEvidence ?? ''; const evidence = supplementalEvidence.trim() ? `${originalEvidence}\n\n补充证据：\n${supplementalEvidence}` : originalEvidence; const submitted = currentState.current; const archiveAtStart = serverArchive.current; setBusy('evaluate'); const controller = new AbortController(); activeRequest.current = controller;
     try {
       const run = async (archive?: NonNullable<typeof serverArchive.current>) => {
         if (accountUser && archive) await writeServerArchive(archive, submitted);
@@ -690,7 +1088,8 @@ function App() {
       const current = currentState.current;
       if (current.campaign.id === submitted.campaign.id && current.progress[targetId]?.evidence === originalEvidence && (current.progress[targetId]?.supplementalEvidence ?? '') === supplementalEvidence) {
         const evaluated = recordAttempt(setEvaluation(current, targetId, result, 'ai'), targetId, { answer: evidence, hintLevelsUsed: hintLevels[targetId] ?? 0, verification: 'ai', passed: result.passed, score: result.score, errorType: result.passed ? 'none' : result.gaps.length ? 'concept' : 'operation', feedback: result.feedback });
-        setState(evaluated);
+        if (serverArchive.current !== archiveAtStart) return;
+        update(evaluated);
         if (accountUser && serverArchive.current === archiveAtStart && archiveAtStart) savePendingDraft({ userId: archiveAtStart.userId, seasonId: archiveAtStart.id, revision: archiveAtStart.revision, state: evaluated, updatedAt: new Date().toISOString() });
       }
       if (serverArchive.current !== archiveAtStart || currentState.current.campaign.id !== submitted.campaign.id) return;
@@ -709,31 +1108,72 @@ function App() {
     finally { activeRequest.current = null; setBusy(null); }
   };
 
-  const claimTask = async () => {
+  // Only the canonical result is acknowledged. Later edits still need a separate save.
+  const applySettlement = (archive: NonNullable<typeof serverArchive.current>, canonical: LearningState, submitted: LearningState) => {
+    const current = currentState.current;
+    const unchanged = current === submitted || JSON.stringify(current) === JSON.stringify(submitted);
+    const next = unchanged ? canonical : reconcileServerState(canonical, submitted, current);
+    archive.confirmed = canonical;
+    currentState.current = next;
+    setState(next);
+    setSyncStatus(unchanged ? 'saved' : 'saving');
+    try {
+      clearPendingDraft(archive.userId, archive.id, submitted);
+      if (!unchanged) savePendingDraft({ userId: archive.userId, seasonId: archive.id, revision: archive.revision,
+        state: next, updatedAt: new Date().toISOString() });
+    } catch { setSaveError('服务器已结算，本机辅助缓存暂不可写。'); }
+  };
+
+  const settleTask = async (diagnostic?: LearningState) => {
     if (settlementInFlight.current) return;
-    if (!task || (!taskProgress?.selfChecked && !(taskProgress?.evaluationSource === 'ai' && taskProgress?.evaluation?.passed))) { flash({ title: '还没有可结算的检查记录', body: '先自行核对目标和证据，或提交给 AI 验收。', tone: 'warning' }); return; }
+    if (readOnly) { setSaveError('此赛季只读，请在个人主页恢复后继续。'); return; }
+    const progress = diagnostic?.progress[task.id] ?? taskProgress;
+    if (!task || !progress || (!progress.selfChecked && !(progress.evaluationSource === 'ai' && progress.evaluation?.passed))) { flash({ title: '还没有可结算的检查记录', body: '先自行核对目标和证据，或提交给 AI 验收。', tone: 'warning' }); return; }
     settlementInFlight.current = true;
-    const targetTask = task; const targetId = task.id; const submitted = structuredClone(currentState.current);
-    const archiveAtId = serverArchive.current?.id;
+    const targetId = task.id; const submitted = diagnostic ?? currentState.current;
+    const origin = serverArchive.current;
+    const recorded = () => {
+      setDiagnosticMode(false);
+      setTab('today');
+      flash({ title: '诊断通过 · 已记录掌握', body: '回答与自行完成记录已保存，不授予 AI 验证或高价值道具。', tone: 'success' });
+    };
     setBusy('settle');
     try {
-      const verification = taskProgress.evaluationSource === 'ai' && taskProgress.evaluation?.passed ? 'ai' : 'self';
+      const verification = !diagnostic && progress.evaluationSource === 'ai' && progress.evaluation?.passed ? 'ai' : 'self';
       if (accountUser) {
         const outcome = await queueServerRequest(async archive => {
           await writeServerArchive(archive, submitted);
-          const response = await apiFetch(`/api/seasons/${archive.id}/settle`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: archive.revision, taskId: targetId, verification }) });
+          if (serverArchive.current !== archive) throw new DOMException('赛季已切换', 'AbortError');
+          const baseline = archive.confirmed;
+          const response = await apiFetch(`/api/seasons/${archive.id}/settle`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ revision: archive.revision, taskId: targetId, verification }),
+            signal: AbortSignal.timeout(20000),
+          });
           const payload = await response.json();
-          if (!response.ok) { if (response.status === 409) { archive.conflicted = true; setSyncStatus('conflict'); } throw new Error(payload.error ?? '服务器未确认任务结算'); }
+          if (serverArchive.current !== archive) throw new DOMException('赛季已切换', 'AbortError');
+          if (!response.ok) {
+            if (response.status === 409) {
+              archive.conflicted = true;
+              setSyncStatus('conflict');
+              setSaveError('任务结算前档案已变化，请核对服务器版本。');
+            }
+            throw new Error('证据已保存，任务完成状态待确认。请重新载入核对。');
+          }
+          if (payload.season?.id !== archive.id || payload.season.state?.progress?.[targetId]?.status !== 'completed' ||
+              payload.season.state.campaign?.id !== baseline.campaign.id ||
+              payload.season.state.progress[targetId].evidence !== submitted.progress[targetId].evidence ||
+              !learningStateSchema.safeParse(payload.season.state).success ||
+              !Array.isArray(payload.rewards) || typeof payload.alreadyCompleted !== 'boolean' ||
+              payload.season.revision !== archive.revision + (payload.alreadyCompleted ? 0 : 1))
+            throw new Error('任务结算回执无法核对，请重新载入。');
           archive.revision = payload.season.revision;
-          const canonical = payload.season.state as LearningState;
-          const settled = reconcileServerState(canonical, submitted, currentState.current);
-          update(settled);
-          savePendingDraft({ userId: archive.userId, seasonId: archive.id, revision: archive.revision, state: settled, updatedAt: new Date().toISOString() });
-          setSyncStatus('saved');
-          return { settled, rewards: payload.rewards as Array<{ reward: { xp: number; coins: number; items: Array<{ name: string }> } }>, alreadyCompleted: payload.alreadyCompleted as boolean };
+          applySettlement(archive, payload.season.state, baseline);
+          return { rewards: payload.rewards as Array<{ reward: { xp: number; coins: number; items: Array<{ name: string }> } }>, alreadyCompleted: payload.alreadyCompleted as boolean };
         });
-        if (serverArchive.current?.id !== archiveAtId) return;
-        await refreshServerRewards();
+        if (serverArchive.current !== origin) return;
+        void refreshServerRewards();
+        if (diagnostic) { recorded(); return; }
         const xp = outcome.rewards.reduce((sum, entry) => sum + entry.reward.xp, 0);
         const coins = outcome.rewards.reduce((sum, entry) => sum + entry.reward.coins, 0);
         const items = outcome.rewards.flatMap(entry => entry.reward.items.map(item => item.name));
@@ -741,25 +1181,27 @@ function App() {
         return;
       }
       const next = completeTask(submitted, targetId, verification);
-      const newlyCompleted = next.progress[task.id]?.status === 'completed' && taskProgress.status !== 'completed';
-      const saved = saveStateSafely(next);
-      if (!saved.ok) setSaveError(`任务已在本页更新，但自动保存失败：${saved.error}`);
+      const newlyCompleted = next.progress[task.id]?.status === 'completed' && progress.status !== 'completed';
+      saveGuestResult(next);
       update(next);
+      if (diagnostic) { recorded(); return; }
       if (newlyCompleted) {
         const entry = next.rewardLedger?.find(item => item.taskId === task.id && item.kind === 'mission');
         flash({ title: '成果已归档 · 奖励入账', body: `+${entry?.reward.xp ?? task.xp} XP · +${formatHafverCoins(entry?.reward.coins ?? 0)} 哈弗币${entry?.reward.items.length ? ` · ${entry.reward.items.map(item => item.name).join('、')}` : ''}。${verification === 'ai' ? 'AI 核验来源已保存。' : '自行完成与 AI 验证分开记录。'}`, tone: 'success' });
       }
-    } catch (error) { flash({ title: '行动未能结算', body: error instanceof Error ? error.message : '请重新检查前置任务与证据。', tone: 'warning' }); }
+    } catch (error) { if (serverArchive.current !== origin) return; flash({ title: '行动未能结算', body: error instanceof Error ? error.message : '请重新检查前置任务与证据。', tone: 'warning' }); }
     finally { settlementInFlight.current = false; setBusy(null); }
   };
 
   const saveNote = (value: string) => {
+    if (readOnly) return;
     if (!task) return;
     setNote(value);
-    setState(previous => ({ ...previous, notes: { ...previous.notes, [task.id]: value } }));
+    update(previous => ({ ...previous, notes: { ...previous.notes, [task.id]: value } }));
   };
 
   const importBackup = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    if (accountUser) { setSaveError('登录模式下不能用本机备份覆盖服务器赛季。'); return; }
     const file = event.target.files?.[0]; if (!file) return;
     try {
       const restored = importState(await file.text()); update(restored); setAllowOverwrite(true); setSaveError(''); setSelectedStage(0); setSelectedTaskId(restored.lastTaskId ?? restored.campaign.stages[0]?.tasks[0]?.id ?? '');
@@ -768,18 +1210,92 @@ function App() {
     finally { event.target.value = ''; }
   };
 
-  const completeReview = async (answer = reviewAnswer, hintUsed = reviewHintUsed) => {
-    const reviewTaskId = selectedReviewTaskId ?? nextReview?.taskId;
-    if (!reviewTaskId) return;
-    if (answer.trim().length < 8) { flash({ title: '先写下自己的回忆', body: '至少写几个关键点，再核对和安排下一次复习。', tone: 'warning' }); return; }
-    let rewardCoins=0;
-    if(accountUser&&serverArchive.current){
-      try{const result=await queueServerRequest(async archive=>{const response=await apiFetch(`/api/seasons/${archive.id}/reviews/settle`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:archive.revision,taskId:reviewTaskId,rating:reviewRating,answer,hintUsed})});const payload=await response.json();if(!response.ok)throw new Error(payload.error==='REVIEW_NOT_DUE'?'这条复习已处理或尚未到期，请刷新赛季。':payload.error??'复习结算失败');archive.revision=payload.season.revision;update(payload.season.state as LearningState);rewardCoins=payload.reward?.coins??0;return true;});void result;await refreshServerRewards();}
-      catch(error){flash({title:'复习没有结算',body:error instanceof Error?error.message:'请刷新后重试。',tone:'warning'});return;}
-    }else update(rateReview(state, reviewTaskId, reviewRating, new Date(), { answer, hintUsed }));
-    setSelectedReviewTaskId(undefined);
-    setReviewRating(3); setReviewAnswer(''); setReviewHintUsed(false); setReviewRevealed(false);
-    flash({ title: '记忆维护完成', body: `下一次复习已重新排期。${rewardCoins?`有效回忆奖励 +${rewardCoins} 哈弗币。`:''}`, tone: 'success' });
+  const completeReview = async (card: ReviewCard) => {
+    if (settlementInFlight.current || checkingReview || !reviewRevealed || readOnly) return;
+    if (!activeReview || card !== activeReview || Date.parse(card.dueAt) > Date.now()) return;
+    const answer = reviewAnswer.trim();
+    if (answer.length < 8 || answer.length > 10000) {
+      flash({ title: '请检查回忆答案', body: '答案需要 8 至 10000 个字符。', tone: 'warning' });
+      return;
+    }
+    const submitted = currentState.current;
+    const origin = serverArchive.current;
+    const intent = { taskId: card.taskId, rating: reviewRating, answer, hintUsed: reviewHintUsed,
+      expectedDueAt: card.dueAt, expectedHistoryCount: card.history.length };
+    settlementInFlight.current = true;
+    setReviewSending(true);
+    try {
+      let note = '';
+      if (accountUser) {
+        if (!origin || origin.userId !== accountUser.id || origin.id !== currentSeasonId) return;
+        const record = pendingReview ?? { userId: accountUser.id, seasonId: origin.id, intent, operationId: crypto.randomUUID() };
+        if (record.userId !== accountUser.id || record.seasonId !== origin.id || JSON.stringify(record.intent) !== JSON.stringify(intent))
+          throw new Error('本机记录与当前题目不一致，请重新载入原答案。');
+        try { savePendingReview(record); }
+        catch { throw new Error('无法安全保存本次操作或已有待核对的记录。未提交，请复制答案后再试。'); }
+        setPendingReview(record);
+        // The durable pending operation now owns the answer. Never give a transient
+        // draft priority over it, including after losing the server response.
+        try { releaseReviewDraft(); setReviewStorageMessage(''); }
+        catch { setReviewStorageMessage('回答已存入待核对记录，标签页副本未清除。'); }
+        const { operationId } = record;
+        const result = await queueServerRequest(async archive => {
+          if (archive.conflicted || archive.lifecycleStatus !== 'active') throw new Error('请先核对档案状态，当前答案仍保留。');
+          // Flush edits made before the review. Otherwise a review response could silently replace them.
+          if (submitted !== archive.confirmed && submitted === currentState.current) await writeServerArchive(archive, submitted);
+          const baseline = archive.confirmed;
+          const response = await apiFetch(`/api/seasons/${archive.id}/reviews/settle`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...record.intent, revision: archive.revision, operationId }),
+            signal: AbortSignal.timeout(20000),
+          });
+          const payload = await response.json();
+          if (serverArchive.current !== archive) throw new DOMException('赛季已切换', 'AbortError');
+          if (!response.ok) {
+            if (response.status === 409 && payload.error !== 'OPERATION_MISMATCH') {
+              archive.conflicted = true;
+              setSyncStatus('conflict');
+              setSaveError('排期或赛季已更新，请核对服务器版本。本次回答仍保留。');
+            }
+            if (payload.error === 'ARCHIVE_REPAIR_REQUIRED') throw new Error('历史档案需要核对，答案已保留，未再次发奖。');
+            if (response.status === 409) throw new Error('排期或赛季已变化，请先保留答案并核对服务器版本。');
+            throw new Error('未收到服务器确认，请保留答案并重试。');
+          }
+          const receipt = { operationId: payload.operationId, taskId: intent.taskId, reviewNumber: payload.reviewNumber,
+            acceptedRevision: payload.acceptedRevision, dueAt: payload.dueAt, creditedCoins: payload.reward?.coins };
+          if (payload.season?.id !== archive.id || payload.season.state?.campaign?.id !== baseline.campaign.id ||
+              !learningStateSchema.safeParse(payload.season.state).success ||
+              !matchesReviewReceipt(record, receipt, payload.season.state.reviews, payload.season.revision) ||
+              payload.season.revision < archive.revision || typeof payload.replayed !== 'boolean' ||
+              (!payload.replayed && (payload.acceptedRevision !== archive.revision + 1 ||
+                payload.season.revision !== payload.acceptedRevision)))
+            throw new Error('未能核对复习回执，请保留答案。');
+          archive.revision = payload.season.revision;
+          archive.lifecycleStatus = payload.season.lifecycleStatus ?? 'active';
+          applySettlement(archive, payload.season.state, baseline);
+          try { clearPendingReview(archive.userId, archive.id, operationId); }
+          catch { setSaveError('复习已确认，本机回执待下次打开时核对。'); }
+          return payload;
+        });
+        note = result.replayed ? '原记录已确认，没有重复入账。'
+          : result.reward?.coins ? `有效回忆奖励 +${result.reward.coins} 哈弗币。` : '';
+      } else {
+        const next = rateReview(submitted, card.taskId, reviewRating, new Date(), intent);
+        saveGuestResult(next);
+        try { releaseReviewDraft(); }
+        catch { setSaveError('回答已保存，标签页副本未清除。'); }
+        update(next);
+      }
+      if (serverArchive.current !== origin) return;
+      resetReview();
+      flash({ title: '记忆维护完成', body: '下一次复习已重新排期。' + note, tone: 'success' });
+      if (accountUser) void refreshServerRewards();
+    } catch (error) {
+      if (serverArchive.current === origin) flash({ title: '复习尚未确认', body: error instanceof Error ? error.message : '请保留回答后重试。', tone: 'warning' });
+    } finally {
+      setReviewSending(false);
+      settlementInFlight.current = false;
+    }
   };
 
   const switchToCampaign = (id: string) => {
@@ -802,6 +1318,10 @@ function App() {
     return () => window.removeEventListener('popstate', syncRoute);
   }, [authLoaded, accountUser?.id]);
 
+  if (serviceFailed) return <main className="account-gate"><div role="alert" className="account-panel">
+    <h1>暂时无法确认服务或账号状态</h1><p>未切换为本地训练，原学习档案仍保留。请检查连接后重试。</p>
+    <button className="modal-submit" onClick={() => { setServiceFailed(false); setServiceAttempt(value => value + 1); }}>重新检测服务</button>
+  </div></main>;
   if (!authLoaded) return <main className="account-gate"><div role="status" className="account-panel">正在恢复账号会话…</div></main>;
   if (connection.accounts && !accountUser) return <AccountGate onAuthenticated={setAccountUser}/>;
   if (connection.accounts && accountUser && scopedUserId !== accountUser.id) return <main className="account-gate"><div role={saveError ? 'alert' : 'status'} className="account-panel">{legacyImportPending ? <><h1>迁移本机旧档案？</h1><p>发现 {legacyImportPending.length} 个学习赛季 · {legacyImportPending.reduce((sum, item) => sum + Object.values(item.progress).filter(progress => progress.status === 'completed').length, 0)} 项历史任务完成记录。</p><ul>{legacyImportPending.map(item => <li key={item.campaign.id}>{item.campaign.title} · {Object.values(item.progress).filter(progress => progress.status === 'completed').length}/{Object.keys(item.progress).length} 项</li>)}</ul><p>服务端会重新校验结构、保留符合条件的学习成果；旧钱包、道具和 AI 验证标记不会迁入可信奖励。成功前不会删除或覆盖浏览器原档。</p><button className="modal-submit" onClick={() => void importLegacyArchives()}>确认迁移并核对</button><button className="text-button" onClick={() => void startFreshServerSeason()}>不迁移，开始 NumPy 新赛季</button></> : <>{saveError || '正在载入此账号的服务器档案…'}{saveError && <button className="modal-submit" onClick={() => window.location.reload()}>重新连接并重试</button>}</>}</div></main>;
@@ -827,65 +1347,97 @@ function App() {
     return archive.revision;
   };
   const applyLifecycle = async (payload: {season:{id:string;revision:number;lifecycleStatus:'active'|'paused'|'archived';state:LearningState};currentSeasonId:string|null;selectionRevision:number}) => {
-    const userId = accountUser!.id; const sequence = ++seasonSwitchSequence.current;
+    if (!accountUser || accountUser.id !== currentAccountId.current) return;
+    const userId = accountUser.id;
+    const origin = serverArchive.current;
+    assertServerSeason(payload.season, payload.season.id, origin?.id === payload.season.id ? origin.revision : 1);
+    const sequence = ++seasonSwitchSequence.current;
     setServerSeasons(previous => previous.map(item => item.id === payload.season.id ? {...item, ...payload.season} : item));
     seasonSelectionRevisionRef.current = payload.selectionRevision; setSeasonSelectionRevision(payload.selectionRevision); setCurrentSeasonId(payload.currentSeasonId ?? '');
-    if (serverArchive.current?.id === payload.season.id) { serverArchive.current.revision = payload.season.revision; serverArchive.current.lifecycleStatus = payload.season.lifecycleStatus; }
-    if (payload.season.lifecycleStatus !== 'archived' || serverArchive.current?.id !== payload.season.id) return;
+    if (origin?.id !== payload.season.id) return;
+    if (payload.season.lifecycleStatus !== 'archived') {
+      restoreServerSeason(userId, payload.season);
+      return;
+    }
     serverHydrated.current = false; serverArchive.current = null; activeRequest.current?.abort();
     if (!payload.currentSeasonId) return;
     const response = await apiFetch(`/api/seasons/${payload.currentSeasonId}`);
     if (!response.ok) throw new Error('已归档，但备用赛季读取失败，请刷新重试');
     const {season} = await response.json();
     if (currentAccountId.current !== userId || sequence !== seasonSwitchSequence.current) return;
-    serverArchive.current = {id:season.id,revision:season.revision,userId,lifecycleStatus:season.lifecycleStatus}; serverHydrated.current = true;
-    currentState.current = season.state; setState(season.state); setSelectedTaskId(season.state.lastTaskId ?? season.state.campaign.stages[0].tasks[0].id); setHintLevels({}); setDiagnosticMode(false); setAdaptation(null); setSaveError('');
+    assertServerSeason(season, payload.currentSeasonId);
+    restoreServerSeason(userId, season);
+    setHintLevels({}); setDiagnosticMode(false); setAdaptation(null);
   };
   const continueProfileSeason = async (id: string, taskId?: string) => {
     if (!await switchServerSeason(id)) return;
     const next = currentState.current;
     const selected = taskId ?? next.lastTaskId ?? next.campaign.stages[0]?.tasks[0]?.id;
     if (!selected || !next.progress[selected]) return;
-    setSelectedTaskId(selected); setState({...next,lastTaskId:selected}); window.history.pushState({}, '', '/'); setTab('workspace');
+    setSelectedTaskId(selected); update({...next,lastTaskId:selected}); window.history.pushState({}, '', '/'); setTab('workspace');
   };
 
   if (accountUser && ['inventory','shop','challenges','profile'].includes(tab)) {
     return <Suspense fallback={<main className="account-gate"><div className="account-panel">正在打开页面…</div></main>}>
-      {tab==='inventory' ? <WarehouseScreen account={accountUser.email} onExit={exitStandalone} onLogout={()=>void logout()}/> :
-       tab==='shop' ? <ShopScreen account={accountUser.email} onExit={exitStandalone} onLogout={()=>void logout()} onNavigate={navigateRoute}/> :
+      {tab==='inventory' ? <WarehouseScreen key={accountUser.id} userId={accountUser.id} account={accountUser.email} onExit={exitStandalone} onLogout={()=>void logout()}/> :
+       tab==='shop' ? <ShopScreen key={accountUser.id} userId={accountUser.id} account={accountUser.email} onExit={exitStandalone} onLogout={()=>void logout()} onNavigate={navigateRoute}/> :
        tab==='challenges' ? <ChallengesScreen account={accountUser.email} onExit={exitStandalone} onLogout={()=>void logout()} onNavigate={navigateRoute}/> :
        <ProfileScreen key={accountUser.id} account={accountUser.email} currentSeasonId={currentSeasonId} onExit={exitStandalone} onLogout={()=>void logout()} onNavigate={navigateRoute} onCreateSeason={()=>{navigateRoute('/');setGoalOpen(true);}} onSelectSeason={switchServerSeason} onContinueSeason={continueProfileSeason} onFlushSeason={flushProfileSeason} onLifecycleChanged={applyLifecycle}/>}</Suspense>;
+  }
+
+  const goalDialog = goalOpen && <GoalModal goal={goal} level={level} days={days} minutes={dailyMinutes} reward={reward} connection={connection} model={model} busy={busy === 'generate'} apiKey={apiKey} sourceMaterial={sourceMaterial} language={languagePreference} inferred={extractedPreferences} preview={pendingCampaign} generationMessage={generationMessage} onGoal={handleGoalText} onLevel={setLevel} onDays={setDays} onMinutes={setDailyMinutes} onReward={setReward} onSourceMaterial={setSourceMaterial} onLanguage={setLanguagePreference} onModel={setModel} onApiKey={setApiKey} onLoadNumpy={loadNumpyBlueprint} onAccept={activateBlueprint} onCancelGeneration={() => activeRequest.current?.abort()} onFile={async event=>{const file=event.target.files?.[0];if(!file)return;try{if(file.size>2000000)throw new Error('文本材料不能超过 2 MB');const text=await file.text();setSourceMaterial(text);flash({title:'材料已读取',body:`已完整读取 ${file.name}，共 ${text.length} 字符。${text.length>20000?'超出 20000 字符生成上限，请在文本框中手动截取并注明范围。':'内容可作为课程资料依据。'}`,tone:text.length>20000?'warning':'success'});}catch(error){flash({title:'材料读取失败',body:error instanceof Error?error.message:'请粘贴纯文本材料。',tone:'warning'});}finally{event.target.value='';}}} onClose={() => { if(busy==='generate')activeRequest.current?.abort(); setGoalOpen(false); setApiKey(''); }} onGenerate={runGeneration}/>;
+  if (accountUser && !serverArchive.current) {
+    return <main className="account-gate">
+      <section className="account-panel">
+        <h1>请先选择学习赛季</h1>
+        <p>当前没有已载入的课程。你可以在个人主页切换或恢复赛季，也可以创建新赛季。</p>
+        <button type="button" className="modal-submit" onClick={() => navigateRoute('/profile')}>前往个人主页</button>
+        <button type="button" className="text-button" onClick={openGoal}>创建新赛季</button>
+        {saveError && <p role="alert">{saveError}</p>}
+      </section>
+      {goalDialog}
+    </main>;
   }
 
   return (
     <main className="app-shell">
       <header className="topbar">
-        <button className="mobile-menu icon-button" aria-label="打开导航" onClick={() => setMobileNav(value => !value)}><Menu size={19} /></button>
-        <button className="brand" onClick={() => { setTab('missions'); setMobileNav(false); }} aria-label="九格行动主页">
-          <span className="brand-mark"><span /><span /><span /><span /><span /><span /><span /><span /><span /></span>
-          <span className="brand-copy"><strong>NINEGRID</strong><small>九格行动</small></span>
-        </button>
-        <div className="topbar-divider" />
-        <div className="topbar-season"><span className="status-light" /> SEASON 01 <span className="muted">/</span> 个人成长计划</div>
-        <nav className={`main-nav ${mobileNav ? 'nav-open' : ''}`} aria-label="主导航">
-          <button className={`nav-link ${tab === 'today' ? 'active' : ''}`} onClick={() => { setTab('today'); setMobileNav(false); }}><Clock3 size={15}/>今日节目表</button>
-          <button className={`nav-link ${tab === 'missions' ? 'active' : ''}`} onClick={() => { setTab('missions'); setMobileNav(false); }}><Crosshair size={15} />课程总览</button>
-          <button className={`nav-link ${tab === 'workspace' ? 'active' : ''}`} onClick={() => { setTab('workspace'); setMobileNav(false); }}><BookOpen size={15}/>学习工作区</button>
-          <button className={`nav-link ${tab === 'archive' ? 'active' : ''}`} onClick={() => { setTab('archive'); setMobileNav(false); }}><Layers2 size={15} />情报档案</button>
-          <button className={`nav-link ${tab === 'reviews' ? 'active' : ''}`} onClick={() => { setTab('reviews'); setMobileNav(false); }}><Radio size={15} />复习信号室 {dueReview.length > 0 && <span className="nav-count">{dueReview.length}</span>}</button>
-          {accountUser && <><button className={`nav-link ${tab === 'inventory' ? 'active' : ''}`} onClick={() => { navigateRoute('/inventory'); setMobileNav(false); }}><Backpack size={15}/>仓库</button><button className={`nav-link ${tab === 'shop' ? 'active' : ''}`} onClick={() => { navigateRoute('/shop'); setMobileNav(false); }}><KeyRound size={15}/>商城</button><button className={`nav-link ${tab === 'challenges' ? 'active' : ''}`} onClick={() => { navigateRoute('/challenges'); setMobileNav(false); }}><Swords size={15}/>挑战</button><button className={`nav-link ${tab === 'profile' ? 'active' : ''}`} onClick={() => { navigateRoute('/profile'); setMobileNav(false); }}><UserRound size={15}/>主页</button></>}
-        </nav>
+        <MainNavigation current={tab} signedIn={!!accountUser} dueCount={dueReview.length}
+          onSelect={setTab} onNavigate={navigateRoute} />
         <div className="topbar-actions">
           {accountUser && <button className="text-button account-identity" onClick={() => void logout()} title="退出登录" aria-label="退出登录">{accountUser.email} · 退出</button>}
           {accountUser && serverSeasons.length > 0 && <select aria-label="切换服务器学习赛季" className="campaign-switch" value={serverArchive.current?.id ?? ''} onChange={event => void switchServerSeason(event.target.value)}>{serverSeasons.map(season => <option key={season.id} value={season.id}>{season.title}</option>)}</select>}
           {state.history?.length ? <select aria-label="切换学习目标" className="campaign-switch" value={campaign.id} onChange={event => switchToCampaign(event.target.value)}><option value={campaign.id}>{campaign.title}</option>{state.history.map(item=><option key={item.campaign.id} value={item.campaign.id}>{item.campaign.title}</option>)}</select> : null}
-          <div className="connection-pill"><span className={`connection-dot ${connection.configured || apiKey ? 'online' : ''}`} />{accountUser ? syncStatus === 'saved' ? '服务器已同步' : syncStatus === 'saving' ? '同步中…' : syncStatus === 'conflict' ? '版本冲突' : syncStatus === 'error' ? '尚未同步' : '载入中…' : connection.configured || apiKey ? 'AI 已就绪' : '本地训练'}<ChevronDown size={13} /></div>
+          <div className="connection-pill"><span className={`connection-dot ${connection.configured || apiKey ? 'online' : ''}`} />{accountUser ? syncStatus === 'saved' ? resumeError ? '进度待核对' : '服务器已同步' : syncStatus === 'saving' ? '同步中…' : syncStatus === 'conflict' ? '版本冲突' : syncStatus === 'error' ? '尚未同步' : '载入中…' : connection.configured || apiKey ? 'AI 已就绪' : '本地训练'}<ChevronDown size={13} /></div>
           <button className="icon-button settings-trigger" aria-label="连接设置" onClick={() => setSettingsOpen(true)}><Settings2 size={17} /></button>
           <span className="avatar" aria-label={`${stats.xp} 点经验`}>NG</span>
         </div>
       </header>
 
-      {saveError && <div className="storage-warning" role="alert"><span>{saveError}</span>{accountUser ? <div className="storage-actions">{syncStatus === 'conflict' ? <><button onClick={() => { const blob = new Blob([exportState(currentState.current)], { type: 'application/json' }); const link = document.createElement('a'); link.href = URL.createObjectURL(blob); link.download = 'ninegrid-unsynced-draft.json'; link.click(); URL.revokeObjectURL(link.href); }}>导出本机草稿</button><button onClick={() => void recoverServerArchive('server')}>加载服务器版本（放弃本机草稿）</button></> : <button onClick={() => void recoverServerArchive('retry')}>重试同步</button>}</div> : <button onClick={() => { setAllowOverwrite(true); setSaveError(''); }}>我已备份旧存档，允许使用新存档</button>}</div>}
+      {accountUser && resumeError && <div className="storage-warning" role="status">
+        <span>暂时无法核对其他设备的进度，当前内容已保留。</span>
+        <button type="button" onClick={() => retryResume.current?.()}>重新核对进度</button>
+      </div>}
+      {accountUser && assetsPending && <div className="storage-warning" role="status">
+        <span>账户余额和收藏待刷新，课程进度单独保存。</span>
+        <button type="button" onClick={() => void refreshServerRewards()}>刷新账户资产</button>
+      </div>}
+      {saveError && <div className="storage-warning" role="alert">
+        <span>{saveError}</span>
+        {accountUser ? <div className="storage-actions">
+          {serverArchive.current?.draftBlocked ? <button onClick={() => window.location.reload()}>重新核对本机草稿</button>
+            : syncStatus === 'conflict' ? <>
+              <button onClick={() => downloadArchive(exportState(currentState.current), 'ninegrid-unsynced-draft.json')}>导出本机草稿</button>
+              <button onClick={() => void recoverServerArchive('server')}>加载服务器版本（放弃本机草稿）</button>
+            </> : <button onClick={() => void recoverServerArchive('retry')}>重试同步</button>}
+        </div> : loaded.warning && !allowOverwrite ? <div className="storage-actions">
+          <button type="button" onClick={() => {
+            try { downloadArchive(rawGuestBackup(), 'ninegrid-original-guest.json'); }
+            catch { setSaveError('读取原存档失败，未改写任何内容。请先恢复浏览器存储权限。'); }
+          }}>导出原始旧存档</button>
+          <button type="button" onClick={() => { setAllowOverwrite(true); setSaveError(''); }}>我已备份旧存档，允许使用新存档</button>
+        </div> : null}
+      </div>}
       {accountUser && savedGenerationDrafts.find(draft => draft.status !== 'activated') && <div className="storage-warning" role="status"><span>服务器有可恢复的课程草稿：{savedGenerationDrafts.find(draft => draft.status !== 'activated')?.status === 'awaiting-confirmation' ? '完整课程待确认' : '已保存部分生成结果'}。</span><button onClick={() => restoreSavedGenerationDraft(savedGenerationDrafts.find(draft => draft.status !== 'activated')!)}>恢复生成草稿</button></div>}
 
       <div className="page-wrap">
@@ -912,20 +1464,31 @@ function App() {
           <div className="section-controls"><button className={`subtab ${tab === 'today' ? 'selected' : ''}`} onClick={() => setTab('today')}>今日</button><button className={`subtab ${tab === 'missions' ? 'selected' : ''}`} onClick={() => setTab('missions')}>课程总览</button><button className={`subtab ${tab === 'workspace' ? 'selected' : ''}`} onClick={() => setTab('workspace')}>学习区</button><button className={`subtab ${tab === 'archive' ? 'selected' : ''}`} onClick={() => setTab('archive')}>档案</button><button className="icon-button search-button" aria-label="搜索任务" onClick={() => flash({ title: '行动筛选', body: '从课程目录中选择想追踪的任务。' })}><Search size={16}/></button></div>
         </div>
 
-        {tab === 'today' ? <TodaySchedule schedule={dailyPlan} tasks={allTasks} progress={state.progress} reviews={state.reviews} recommendedTask={nextMission} noRecommendation={diagnosedAsKnown && !nextMission ? '诊断已记录为已掌握；当前仍是阶段前置，完成并结算后才能解锁后续任务。' : undefined} budgetMinutes={getDailyBudgetMinutes(state, localDate)} onVideoWatched={index => setState(previous => markVideoWatched(previous, localDate, index))} onStart={(t, kind) => { if (kind === 'review') { setSelectedReviewTaskId(t.id); setReviewRating(3); setReviewHintUsed(false); setReviewAnswer(''); setReviewRevealed(false); setTab('reviews'); } else { setDiagnosticMode(false); void beginTask(t); } }} onGenerate={() => void requestAiSchedule()} onAdjust={adjustToday} busy={busy === 'schedule'} error={scheduleError}/>
+        {tab === 'today' ? <TodaySchedule readOnly={readOnly} schedule={dailyPlan} tasks={allTasks} progress={state.progress} reviews={state.reviews} recommendedTask={nextMission} noRecommendation={diagnosedAsKnown && !nextMission ? '诊断已记录为已掌握；当前仍是阶段前置，完成并结算后才能解锁后续任务。' : undefined} budgetMinutes={getDailyBudgetMinutes(state, localDate)} onVideoWatched={index => update(previous => markVideoWatched(previous, localDate, index))} onStart={(t, kind) => { if (kind === 'review') { const target = dueReview.find(card => card.taskId === t.id); if (!target || reviewSending || checkingReview) return; if (!pendingReview && !reviewAnswer && selectedReview?.taskId !== t.id) resetReview(target); else if (reviewAnswer && activeReview?.taskId !== t.id) setReviewWarning('已保留上次回答。请先完成或放弃该回答，再切换题目。'); setTab('reviews'); } else { setDiagnosticMode(false); void beginTask(t); } }} onGenerate={() => void requestAiSchedule()} onAdjust={adjustToday} busy={busy === 'schedule'} error={scheduleError}/>
         : tab === 'workspace' && task ? <>
-          <LessonWorkspace task={task} seasonId={accountUser ? serverArchive.current?.id : undefined} progress={taskProgress ?? { completedObjectives: [], evidence: '', status: 'idle' }} content={state.content?.[task.id] ?? task.teaching} loading={busy === 'lesson'} busy={busy === 'evaluate'||busy==='lesson'} editable={isTaskUnlocked(campaign, state.progress, task.id) || taskProgress?.status === 'completed'} feedback={lessonError || taskProgress?.evaluation?.feedback} onObjective={objectiveId => setState(previous => updateObjective(previous, task.id, objectiveId))} onEvidence={value => setState(previous => setEvidence(previous, task.id, value))} onSupplementalEvidence={value => setState(previous => setSupplementalEvidence(previous, task.id, value))} onEvaluate={() => void evaluateWithAI()} onSelfCheck={selfEvaluate} onComplete={claimTask} onCancel={()=>activeRequest.current?.abort()} onHintUsed={level => setHintLevels(previous => ({ ...previous, [task.id]: level }))} diagnosticMode={diagnosticMode} onDiagnosticFinish={(confidence, answer) => {
-            setDiagnosticMode(false);
-            try {
-              let next = setEvidence(state, task.id, answer);
-              if (confidence === 'known') next = completeTask(next, task.id, 'self');
-              next = recordAttempt(next, task.id, { answer, hintLevelsUsed: 0, verification: 'none', passed: confidence === 'known', feedback: confidence === 'known' ? `自行诊断达到标准：${task.acceptance}` : `诊断未通过，返回练习：${task.acceptance}` });
-              update(next);
-              if (confidence === 'known') { setTab('today'); flash({ title: '诊断通过 · 已记录掌握', body: '回答和诊断记录已保存；本次计为自行完成，不授予 AI 验证或高价值道具。阶段仍须完成主线验收任务。', tone: 'success' }); }
-              else flash({ title: '回答已保存 · 进入补练', body: '完成讲解、示例和独立挑战后再提交通关。', tone: 'warning' });
-            } catch (error) { flash({ title: '诊断未能保存', body: error instanceof Error ? error.message : '请检查诊断内容后重试。', tone: 'warning' }); }
-          }}/>
-          <YouTubeResources task={task} budgetMinutes={getDailyBudgetMinutes(state, localDate)} schedule={dailyPlan} language={campaign.language ?? 'mixed'} onScheduleVideo={accountUser ? scheduleVideo : undefined}/>
+          <LessonWorkspace task={task} seasonId={accountUser ? serverArchive.current?.id : undefined} progress={taskProgress ?? { completedObjectives: [], evidence: '', status: 'idle' }} content={state.content?.[task.id] ?? task.teaching} loading={busy === 'lesson'} busy={busy === 'evaluate'||busy==='lesson'||busy==='settle'||readOnly} editable={!readOnly && (isTaskUnlocked(campaign, state.progress, task.id) || taskProgress?.status === 'completed')} feedback={lessonError || taskProgress?.evaluation?.feedback} onObjective={objectiveId => update(previous => updateObjective(previous, task.id, objectiveId))} onEvidence={value => update(previous => setEvidence(previous, task.id, value))} onSupplementalEvidence={value => update(previous => setSupplementalEvidence(previous, task.id, value))} onEvaluate={() => void evaluateWithAI()} onSelfCheck={selfEvaluate} onComplete={() => void settleTask()} onCancel={()=>activeRequest.current?.abort()} onHintUsed={level => setHintLevels(previous => ({ ...previous, [task.id]: level }))} diagnosticMode={diagnosticMode} onDiagnosticFinish={(confidence, answer) => {
+                if (readOnly || settlementInFlight.current) return;
+                try {
+                  const previous = currentState.current;
+                  const last = previous.attempts?.[task.id]?.at(-1);
+                  if (confidence === 'known' && previous.progress[task.id]?.selfChecked &&
+                      previous.progress[task.id].evidence === answer && last?.verification === 'none' &&
+                      last.answer === answer && last.passed) {
+                    void settleTask(previous);
+                    return;
+                  }
+                  let next = setEvidence(previous, task.id, answer);
+                  if (confidence === 'known') next = markSelfChecked(next, task.id);
+                  next = recordAttempt(next, task.id, { answer, hintLevelsUsed: 0, verification: 'none', passed: confidence === 'known',
+                    feedback: confidence === 'known' ? '自行诊断达到标准：' + task.acceptance : '诊断未通过，返回练习：' + task.acceptance });
+                  currentState.current = next;
+                  update(next);
+                  if (confidence === 'known') { void settleTask(next); return; }
+                  setDiagnosticMode(false);
+                  flash({ title: '回答已记录在本页 · 进入补练', body: '完成讲解、示例和独立挑战后再提交通关。', tone: 'warning' });
+                } catch (error) { flash({ title: '诊断未能保存', body: error instanceof Error ? error.message : '请检查诊断内容后重试。', tone: 'warning' }); }
+              }}/>
+          <YouTubeResources task={task} budgetMinutes={getDailyBudgetMinutes(state, localDate)} schedule={dailyPlan} language={campaign.language ?? 'mixed'} onScheduleVideo={accountUser && !readOnly ? scheduleVideo : undefined}/>
           <div className="lesson-workspace-secondary"><button className="secondary-button" onClick={() => setTab('missions')}>返回课程总览</button>{lessonError&&<button className="secondary-button" onClick={()=>void beginTask(task)}>重试生成本课讲解</button>}{adaptation&&<div className="adaptation-card"><strong>根据这次结果，建议：{adaptation.recommendation}</strong><p>{adaptation.reason}</p><button className="secondary-button" onClick={()=>{const next=allTasks.find(item=>item.id===adaptation.nextTaskId);if(next)void beginTask(next);}}>打开建议任务 · {adaptation.minutes} 分钟</button></div>}<div className="lesson-resources">{task.resources.map(source => <a key={source.url} href={source.url} target="_blank" rel="noreferrer">{source.title}<SquareArrowOutUpRight size={13}/></a>)}</div>{taskProgress?.status==='completed'&&nextMission&&nextMission.id!==task.id&&<button className="modal-submit" onClick={()=>void beginTask(nextMission)}>继续下一主线任务 · {nextMission.title}<ArrowRight size={15}/></button>}</div></>
         : tab === 'missions' && task && currentStage ? <div className="operations-layout">
           <aside className="mission-rail">
@@ -987,7 +1550,7 @@ function App() {
 
             {taskProgress?.evaluation && <div className={`evaluation-card ${taskProgress.evaluation.passed ? 'evaluation-pass' : 'evaluation-retry'}`}><div className="evaluation-header"><span>{taskProgress.verification === 'ai' ? <Sparkles size={15}/> : <ShieldCheck size={15}/>} {taskProgress.verification === 'ai' ? `AI 校准 · ${taskProgress.evaluation.score} 分` : '行动员自评'}{taskProgress.status === 'completed' && <span className="verdict-chip">已撤离</span>}</span><span className="evaluation-score">{taskProgress.evaluation.passed ? <CircleCheck size={15}/> : <RotateCcw size={14}/>}</span></div><p>{taskProgress.evaluation.feedback}</p>{taskProgress.evaluation.gaps.length > 0 && <ul>{taskProgress.evaluation.gaps.map(gap => <li key={gap}>{gap}</li>)}</ul>}<small>下一步：{taskProgress.evaluation.nextStep}</small></div>}
 
-            {taskProgress?.status !== 'completed' && <div className="assessment-actions"><button className="review-button" onClick={selfEvaluate} disabled={busy !== null || !taskProgress?.evidence.trim()}><ShieldCheck size={14}/>仅记录自评，不给掌握分</button><button className="ai-assessment-button" onClick={evaluateWithAI} disabled={busy !== null || !taskProgress?.evidence.trim()}>{busy === 'evaluate' ? <><span className="spinner"/> 正在核验…</> : <><Sparkles size={14}/>请 AI 核验</>}</button><button className={'extract-button ' + (taskProgress?.selfChecked || taskProgress?.evaluationSource === 'ai' && taskProgress?.evaluation?.passed ? 'extract-ready' : '')} onClick={claimTask} disabled={busy !== null}><span><ArrowUpRight size={17}/></span>结算任务 · +{getTaskReward(task).xp} XP</button></div>}
+            {taskProgress?.status !== 'completed' && <div className="assessment-actions"><button className="review-button" onClick={selfEvaluate} disabled={busy !== null || !taskProgress?.evidence.trim()}><ShieldCheck size={14}/>仅记录自评，不给掌握分</button><button className="ai-assessment-button" onClick={evaluateWithAI} disabled={busy !== null || !taskProgress?.evidence.trim()}>{busy === 'evaluate' ? <><span className="spinner"/> 正在核验…</> : <><Sparkles size={14}/>请 AI 核验</>}</button><button className={'extract-button ' + (taskProgress?.selfChecked || taskProgress?.evaluationSource === 'ai' && taskProgress?.evaluation?.passed ? 'extract-ready' : '')} onClick={() => void settleTask()} disabled={busy !== null}><span><ArrowUpRight size={17}/></span>结算任务 · +{getTaskReward(task).xp} XP</button></div>}
             {taskProgress?.status === 'completed' && <div className="completed-banner"><CircleCheck size={16}/><span>成果已归档 <small>{taskProgress.verification === 'ai' ? 'DeepSeek 核验' : '自行完成（未视为 AI 掌握）'}</small></span><span>+{getTaskReward(task).xp} XP</span></div>}
             <div className="detail-bottom"><span><span className="service-dot"/>{saveError ? '本机自动保存失败' : '本机自动保存'}</span><span><ShieldCheck size={13}/>浏览器本地存储；未启用加密</span></div>
           </section>
@@ -1002,12 +1565,12 @@ function App() {
             <div className="streak-panel"><Flame size={16}/><span>今天的行动记录</span><strong>{startedAt ? '进行中' : stats.completed > 0 ? '档案已保存' : '等待部署'}<small>{startedAt ? timeLabel + ' · 该休息时就休息' : '节奏由你掌握，不靠熬时长'}</small></strong></div>
             <button className="backup-link" onClick={() => { const blob = new Blob([exportState(state)], { type: 'application/json' }); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = 'ninegrid-learning-backup.json'; link.click(); URL.revokeObjectURL(url); flash({ title: '档案已导出', body: '备份文件不含 API Key。', tone: 'success' }); }}><ArrowDown size={13}/>导出赛季情报档案</button>
           </aside>
-        </div> : tab === 'archive' ? <ArchiveScreen state={state} allTasks={allTasks} onRestore={importBackup}/> : tab === 'reviews' ? <ReviewScreen state={state} selectedTaskId={selectedReviewTaskId} onRating={setReviewRating} rating={reviewRating} answer={reviewAnswer} onAnswer={setReviewAnswer} revealed={reviewRevealed} onReveal={()=>setReviewRevealed(true)} onHintUsed={()=>setReviewHintUsed(true)} hintUsed={reviewHintUsed} onComplete={completeReview}/> : tab === 'inventory' && accountUser ? <InventoryScreen key={accountUser.id} seasons={serverSeasons}/> : task ? <LessonWorkspace task={task} seasonId={accountUser ? serverArchive.current?.id : undefined} progress={taskProgress ?? { completedObjectives: [], evidence: '', status: 'idle' }} content={state.content?.[task.id] ?? task.teaching} onEvidence={value => setState(previous => setEvidence(previous, task.id, value))} onEvaluate={() => void evaluateWithAI()} onSelfCheck={selfEvaluate} onComplete={claimTask}/> : null}
+        </div> : tab === 'archive' ? <ArchiveScreen state={state} allTasks={allTasks} onRestore={importBackup}/> : tab === 'reviews' ? <ReviewScreen state={state} cards={cards} card={activeReview} busy={reviewSending || checkingReview || readOnly} frozen={!!pendingReview} notice={syncStatus === 'conflict' ? '档案版本有变化，请先核对服务器版本。' : readOnly ? '此赛季只读，请在个人主页恢复赛季后再复习。' : checkingReview ? '正在核对上次复习…' : reviewWarning} storageMessage={reviewStorageMessage} onReset={abandonChangedReview} onRating={rating => editReview({ rating })} rating={reviewRating} answer={reviewAnswer} onAnswer={answer => editReview({ answer })} revealed={reviewRevealed} onReveal={() => editReview({ revealed: true })} onHintUsed={() => editReview({ hintUsed: true })} hintUsed={reviewHintUsed} onComplete={completeReview}/> : tab === 'inventory' && accountUser ? <InventoryScreen key={accountUser.id} seasons={serverSeasons}/> : task ? <LessonWorkspace task={task} seasonId={accountUser ? serverArchive.current?.id : undefined} progress={taskProgress ?? { completedObjectives: [], evidence: '', status: 'idle' }} content={state.content?.[task.id] ?? task.teaching} onEvidence={value => update(previous => setEvidence(previous, task.id, value))} onEvaluate={() => void evaluateWithAI()} onSelfCheck={selfEvaluate} onComplete={() => void settleTask()}/> : null}
 
         <footer className="global-footer"><span>九格行动 <i>·</i> 每一格，都由真正掌握解锁。</span><span>SESSION <i>—</i> {timeLabel}</span><span>休息也是行动计划的一部分。</span></footer>
       </div>
 
-      {goalOpen && <GoalModal goal={goal} level={level} days={days} minutes={dailyMinutes} reward={reward} connection={connection} model={model} busy={busy === 'generate'} apiKey={apiKey} sourceMaterial={sourceMaterial} language={languagePreference} inferred={extractedPreferences} preview={pendingCampaign} generationMessage={generationMessage} onGoal={handleGoalText} onLevel={setLevel} onDays={setDays} onMinutes={setDailyMinutes} onReward={setReward} onSourceMaterial={setSourceMaterial} onLanguage={setLanguagePreference} onModel={setModel} onApiKey={setApiKey} onLoadNumpy={loadNumpyBlueprint} onAccept={activateBlueprint} onCancelGeneration={() => activeRequest.current?.abort()} onFile={async event=>{const file=event.target.files?.[0];if(!file)return;try{if(file.size>2000000)throw new Error('文本材料不能超过 2 MB');const text=await file.text();setSourceMaterial(text);flash({title:'材料已读取',body:`已完整读取 ${file.name}，共 ${text.length} 字符。${text.length>20000?'超出 20000 字符生成上限，请在文本框中手动截取并注明范围。':'内容可作为课程资料依据。'}`,tone:text.length>20000?'warning':'success'});}catch(error){flash({title:'材料读取失败',body:error instanceof Error?error.message:'请粘贴纯文本材料。',tone:'warning'});}finally{event.target.value='';}}} onClose={() => { if(busy==='generate')activeRequest.current?.abort(); setGoalOpen(false); setApiKey(''); }} onGenerate={runGeneration}/>}
+      {goalDialog}
       {settingsOpen && <SettingsModal apiKey={apiKey} model={model} connection={connection} onApiKey={setApiKey} onModel={setModel} onClose={() => { setSettingsOpen(false); setApiKey(''); }} onApply={() => { setSettingsOpen(false); flash({ title: '连接设置已应用', body: '密钥仅保留在当前页面内存，刷新后需要重新输入。', tone: 'success' }); }}/ >}
       {notification && <div className={`toast ${notification.tone ?? ''}`} role="status"><span className="toast-icon">{notification.tone === 'success' ? <CircleCheck size={16}/> : <Activity size={16}/>}</span><span><strong>{notification.title}</strong>{notification.body && <small>{notification.body}</small>}</span><button className="icon-button compact" onClick={() => setNotification(null)} aria-label="关闭通知"><X size={14}/></button></div>}
     </main>
@@ -1042,11 +1605,23 @@ function ArchiveScreen({ state, allTasks, onRestore }: { state: LearningState; a
   return <section className="utility-screen"><div className="utility-hero"><span className="micro-label">FIELD INTELLIGENCE · DEBRIEF ARCHIVE</span><h2>每条线索，都值得留下。</h2><p>让追踪知识的过程慢慢长成关系网。笔记保存在当前浏览器，可以随时导出带走。</p><div className="archive-summary"><span><strong>{archived.length}</strong><small>已撤离任务</small></span><span><strong>{Object.values(state.notes).filter(Boolean).length}</strong><small>知识线索记录</small></span><span><strong>{state.reviews.length}</strong><small>已建立记忆卡</small></span><button className="secondary-button" onClick={() => { const blob=new Blob([exportState(state)],{type:'application/json'}); const link=document.createElement('a'); link.href=URL.createObjectURL(blob); link.download='ninegrid-learning-backup.json'; link.click(); URL.revokeObjectURL(link.href); }}><ArrowDown size={15}/> 导出情报档案</button><label className="secondary-button upload-button"><RotateCcw size={14}/>安全还原档案<input aria-label="安全还原情报档案" type="file" accept="application/json,.json" onChange={onRestore}/></label></div></div><div className="archive-main"><div className="archive-title"><span><Layers2 size={16}/> 赛季时间线</span><span>{campaign.title} · {campaign.stages.length} 个阶段</span></div><div className="timeline">{campaign.stages.map((stage,index)=><div className="timeline-stage" key={stage.id}><div className="timeline-marker">{String(index+1).padStart(2,'0')}</div><div className="timeline-content"><span className="micro-label">OPERATION {String(index+1).padStart(2,'0')} · {stage.tasks.filter(task=>state.progress[task.id]?.status==='completed').length}/{stage.tasks.length} COMPLETED</span><h3>{stage.title}</h3><p>{stage.description}</p>{stage.tasks.map(task=><div key={task.id} className={`archive-task ${state.progress[task.id]?.status==='completed'?'archive-task-done':''}`}><span className="task-dot dot-investigate"/><span><strong>{task.title}</strong><small>{state.progress[task.id]?.status==='completed'?'✓ 已撤离 · '+(state.progress[task.id].verification==='ai'?'DeepSeek 核验':'自行核对'):'尚未完成'}</small>{state.progress[task.id]?.evidence&&<blockquote>{state.progress[task.id].evidence}</blockquote>}{state.notes[task.id]&&<blockquote>{state.notes[task.id]}</blockquote>}</span><span>{task.xp} XP</span></div>)}</div></div>)}</div></div><div className="archive-tip"><Fingerprint size={16}/><span><strong>白月光线索网</strong><small>追踪“它是谁、从哪里来、与谁相关、下一条线索是什么”。每条行动完成后，写下一个属于自己的关联或意外发现。</small></span></div></section>;
 }
 
-function ReviewScreen({ state, selectedTaskId, rating, onRating, answer, onAnswer, revealed, onReveal, hintUsed, onHintUsed, onComplete }: { state: LearningState; selectedTaskId?: string; rating:number; onRating:(n:number)=>void; answer:string; onAnswer:(value:string)=>void; revealed:boolean; onReveal:()=>void; hintUsed:boolean; onHintUsed:()=>void; onComplete:(answer:string,hintUsed:boolean)=>void }) {
-  const cards = state.reviews.slice().sort((a,b)=>new Date(a.dueAt).getTime()-new Date(b.dueAt).getTime());
-  const card = selectedTaskId ? cards.find(item=>item.taskId===selectedTaskId && new Date(item.dueAt).getTime()<=Date.now()) : cards.find(item=>new Date(item.dueAt).getTime()<=Date.now());
+function ReviewScreen({ state, cards, card, busy, frozen, notice, storageMessage, onReset, rating, onRating, answer, onAnswer, revealed, onReveal, hintUsed, onHintUsed, onComplete }: {
+  state: LearningState; cards: ReviewCard[]; card?: ReviewCard; busy: boolean; frozen: boolean; notice: string; storageMessage: string; onReset: () => void;
+  rating: number; onRating: (n: number) => void; answer: string; onAnswer: (value: string) => void;
+  revealed: boolean; onReveal: () => void; hintUsed: boolean; onHintUsed: () => void; onComplete: (card: ReviewCard) => void;
+}) {
+  if (!card && answer) return <section className="utility-screen review-screen review-recovery">
+    {notice && <p role="status">{notice}</p>}
+    {storageMessage && <p className="review-storage">{storageMessage}</p>}
+    <p role="status">这张卡的排期发生了变化。请先复制保留原答案，放弃后将清除这份本机草稿。</p>
+    <textarea readOnly aria-label="待核对的回忆答案" value={answer} onFocus={event => event.currentTarget.select()}/>
+    <button type="button" onClick={onReset} disabled={busy}>放弃旧回答并重新选题</button>
+  </section>;
   const task = card && state.campaign.stages.flatMap(stage=>stage.tasks).find(item=>item.id===card.taskId);
-  return <section className="utility-screen review-screen"><div className="utility-hero"><span className="micro-label">MEMORY MAINTENANCE · ACTIVE RETRIEVAL</span><h2>先回答，再核对，再排期。</h2><p>先闭卷写答案，确认后再展开线索；复习记录会保存你的回答、提示使用和自评。</p></div><div className="review-workspace">{task&&card?<><div className="review-focus-card"><span className="detail-tag"><Radio size={13}/> 今日记忆信号 · 第 {card.repetitions+1} 次回访</span><h3>{task.recallQuestion}</h3><p>{task.curiosity}</p><label className="review-answer-label">闭卷回忆答案<textarea aria-label="闭卷回忆答案" value={answer} onChange={event=>onAnswer(event.target.value)} placeholder="不用写得完美；先写你真正记得的概念、步骤或判断……"/></label>{!revealed?<button className="review-cta review-submit" onClick={onReveal} disabled={answer.trim().length<8}><Check size={15}/>锁定答案并核对</button>:<div className="review-reveal"><strong>核对线索</strong><p>通过标准：{task.acceptance}</p><p>上次提交的成果：{state.progress[task.id]?.evidence||'暂无旧成果'}</p><details className="recall-hint" onToggle={event=>{if((event.currentTarget as HTMLDetailsElement).open)onHintUsed();}}><summary>查看温和提示{hintUsed?' · 已使用':''}</summary><p>{task.hint}</p></details></div>}<div className="rating-heading">对照后，这次回忆质量如何？<small>这是复习间隔的输入，不是掌握度分数。</small></div><div className="rating-options">{[{value:1,label:'完全没想起',symbol:'1'},{value:2,label:'有点模糊',symbol:'2'},{value:3,label:'想起主要思路',symbol:'3'},{value:4,label:'完整讲清楚',symbol:'4'}].map(option=><button key={option.value} className={`rating-option ${rating===option.value?'rating-selected':''}`} onClick={()=>onRating(option.value)}><span>{option.symbol}</span>{option.label}</button>)}</div><button className="review-cta review-submit" onClick={()=>onComplete(answer,hintUsed)} disabled={!revealed||answer.trim().length<8}><Check size={15}/>保存回答并安排下次复习</button></div><aside className="review-queue"><span className="micro-label">MEMORY SIGNAL QUEUE</span><h3>{cards.length} 条复习信号</h3>{cards.map((item,index)=><div className={`queue-item ${item.taskId===card.taskId?'queue-current':''}`} key={item.taskId}><span>{String(index+1).padStart(2,'0')}</span><span><strong>{state.campaign.stages.flatMap(stage=>stage.tasks).find(value=>value.id===item.taskId)?.title}</strong><small>预计 {new Date(item.dueAt).toLocaleDateString('zh-CN',{month:'short',day:'numeric'})} 回访 · {item.history.length} 次记录</small></span></div>)}</aside></>:<div className="review-clear"><span className="review-clear-icon"><ShieldCheck size={24}/></span><h3>此刻没有待复习的信号。</h3><p>完成任意行动后会安排间隔回访；空档期可以休息，不必为了维持连续记录而硬学。</p><div className="rest-banner"><Headphones size={16}/>留白是复习节奏的一部分。回来时，档案还在。</div></div>}</div></section>;
+  return <section className="utility-screen review-screen"><div className="utility-hero"><span className="micro-label">MEMORY MAINTENANCE · ACTIVE RETRIEVAL</span><h2>先回答，再核对，再排期。</h2><p>先闭卷写答案，确认后再展开线索；复习记录会保存你的回答、提示使用和自评。</p></div>{notice && <p role="status">{notice}</p>}<div className="review-workspace">{task&&card?<><div className="review-focus-card"><span className="detail-tag"><Radio size={13}/> 今日记忆信号 · 第 {card.repetitions+1} 次回访</span><h3>{task.recallQuestion}</h3><p>{task.curiosity}</p><label className="review-answer-label">闭卷回忆答案<textarea aria-label="闭卷回忆答案" readOnly={revealed || busy} maxLength={10000} value={answer} onChange={event=>onAnswer(event.target.value)} placeholder="不用写得完美；先写你真正记得的概念、步骤或判断……"/></label>
+      {storageMessage && <p className="review-storage" role="status">{storageMessage}</p>}
+      {!frozen && answer && <button type="button" className="text-button review-discard" onClick={onReset} disabled={busy}>放弃未提交的回答</button>}
+      {!revealed?<button className="review-cta review-submit" onClick={onReveal} disabled={busy||answer.trim().length<8}><Check size={15}/>锁定答案并核对</button>:<div className="review-reveal"><strong>核对线索</strong><p>通过标准：{task.acceptance}</p><p>上次提交的成果：{state.progress[task.id]?.evidence||'暂无旧成果'}</p><details className="recall-hint" onToggle={event=>{if((event.currentTarget as HTMLDetailsElement).open)onHintUsed();}}><summary>查看温和提示{hintUsed?' · 已使用':''}</summary><p>{task.hint}</p></details></div>}<div className="rating-heading">对照后，这次回忆质量如何？<small>这是复习间隔的输入，不是掌握度分数。</small></div><div className="rating-options">{[{value:1,label:'完全没想起',symbol:'1'},{value:2,label:'有点模糊',symbol:'2'},{value:3,label:'想起主要思路',symbol:'3'},{value:4,label:'完整讲清楚',symbol:'4'}].map(option=><button key={option.value} className={`rating-option ${rating===option.value?'rating-selected':''}`} disabled={busy || frozen} onClick={()=>onRating(option.value)}><span>{option.symbol}</span>{option.label}</button>)}</div><button className="review-cta review-submit" onClick={()=>onComplete(card)} disabled={busy||!revealed||answer.trim().length<8}><Check size={15}/>保存回答并安排下次复习</button></div><aside className="review-queue"><span className="micro-label">MEMORY SIGNAL QUEUE</span><h3>{cards.length} 条复习信号</h3>{cards.map((item,index)=><div className={`queue-item ${item.taskId===card.taskId?'queue-current':''}`} key={item.taskId}><span>{String(index+1).padStart(2,'0')}</span><span><strong>{state.campaign.stages.flatMap(stage=>stage.tasks).find(value=>value.id===item.taskId)?.title}</strong><small>预计 {new Date(item.dueAt).toLocaleDateString('zh-CN',{month:'short',day:'numeric'})} 回访 · {item.history.length} 次记录</small></span></div>)}</aside></>:<div className="review-clear"><span className="review-clear-icon"><ShieldCheck size={24}/></span><h3>此刻没有待复习的信号。</h3><p>完成任意行动后会安排间隔回访；空档期可以休息，不必为了维持连续记录而硬学。</p><div className="rest-banner"><Headphones size={16}/>留白是复习节奏的一部分。回来时，档案还在。</div></div>}</div></section>;
 }
 
 export default App;

@@ -3,12 +3,12 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { completeTask, createProgressForCampaign, markSelfChecked, setEvidence, updateObjective } from '../src/lib/engine';
-import { createInitialState, exportState } from '../src/lib/storage';
+import { createInitialState, exportState, setStorageScope } from '../src/lib/storage';
 import { NUMPY_DEMO_CAMPAIGN } from '../src/lib/numpyDemo';
 
 function stubOfflineApi() {
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-    if (String(input) === '/api/status') return new Response(JSON.stringify({ configured: false, model: 'deepseek-flash' }), { status: 200 });
+    if (String(input) === '/api/status') return new Response(JSON.stringify({ configured: false, model: 'deepseek-flash', accounts: false }), { status: 200 });
     return new Response(JSON.stringify({ error: 'API_KEY_MISSING' }), { status: 503 });
   }));
 }
@@ -20,7 +20,29 @@ function openFirstNumpyTask() {
 
 describe('NumPy learning flow in the interface', () => {
   beforeEach(() => { window.localStorage.clear(); stubOfflineApi(); });
-  afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+  afterEach(() => { cleanup(); setStorageScope(); vi.unstubAllGlobals(); });
+
+  it('returns focus after closing mobile navigation and dismisses it on outside input', async () => {
+    render(<App/>);
+    const toggle = await screen.findByRole('button', { name: '打开导航' });
+    const nav = screen.getByRole('navigation', { name: '主导航' });
+    expect(toggle.getAttribute('aria-controls')).toBe(nav.id);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    const today = within(nav).getByRole('button', { name: '今日节目表' });
+    today.focus();
+    fireEvent.keyDown(today, { key: 'Escape' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(toggle);
+    fireEvent.click(toggle);
+    fireEvent.pointerDown(document.body);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(toggle);
+    fireEvent.click(today);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(await screen.findByText(/实时推荐/)).toBeTruthy();
+  });
 
   it('starts with a beginner-aware NumPy blueprint, records a completion, reloads it, and switches goals', async () => {
     const view = render(<App/>);
@@ -76,7 +98,7 @@ describe('NumPy learning flow in the interface', () => {
   it('allows a self-completed task to keep its evidence and upgrade to AI verification once', async () => {
     let evaluationCalls = 0;
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      if (String(input) === '/api/status') return new Response(JSON.stringify({ configured: false, model: 'deepseek-flash' }), { status: 200 });
+      if (String(input) === '/api/status') return new Response(JSON.stringify({ configured: false, model: 'deepseek-flash', accounts: false }), { status: 200 });
       if (String(input) === '/api/evaluate') {
         evaluationCalls += 1;
         const evaluation = evaluationCalls === 1 ? { passed: false, score: 55, feedback: '请补充实际输出。', gaps: ['缺少运行结果'], nextStep: '补充输出后重试' } : { passed: true, score: 92, feedback: '预测和实测一致。', gaps: [], nextStep: '继续' };
@@ -167,6 +189,132 @@ describe('NumPy learning flow in the interface', () => {
       expect(saved.reviews.find((card: { taskId: string }) => card.taskId === second.id).history).toHaveLength(1);
       expect(saved.reviews.find((card: { taskId: string }) => card.taskId === first.id).history).toHaveLength(0);
     });
+  });
+
+  it('keeps the question chosen in Today while rating or clearing text before submission', async () => {
+    let state = createInitialState();
+    state.campaign = NUMPY_DEMO_CAMPAIGN;
+    state.progress = createProgressForCampaign(NUMPY_DEMO_CAMPAIGN);
+    const [first, second] = NUMPY_DEMO_CAMPAIGN.stages[0].tasks;
+    for (const item of [first, second]) {
+      state.progress[item.id] = { completedObjectives: item.objectives.map(objective => objective.id), evidence: '我预测了数组维度，分别运行求和并验证输出。', status: 'active' };
+      state = completeTask(state, item.id, 'self', new Date('2020-01-01T12:00:00Z'));
+    }
+    state.reviews[0].dueAt = '2020-01-05T00:00:00.000Z';
+    window.localStorage.setItem('ninegrid.learning.v1', exportState(state));
+    render(<App/>);
+    await screen.findByRole('heading', { name: 'NumPy 数据准备行动' });
+    fireEvent.click(within(screen.getByRole('navigation', { name: '主导航' })).getByRole('button', { name: '今日节目表' }));
+    fireEvent.click(await screen.findByRole('button', { name: '开始复习' + first.title }));
+    const question = () => screen.getByRole('heading', { name: first.recallQuestion });
+    expect(question()).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /完整讲清楚/ }));
+    expect(question()).toBeTruthy();
+    const field = screen.getByRole('textbox', { name: '闭卷回忆答案' });
+    fireEvent.change(field, { target: { value: '第一张的初稿' } });
+    fireEvent.change(field, { target: { value: '' } });
+    expect(question()).toBeTruthy();
+    expect(Object.keys(sessionStorage).filter(k => k.startsWith('ninegrid.review.draft.'))).toHaveLength(0);
+    fireEvent.change(field, { target: { value: '重新写一遍第一张的完整答案。' } });
+    fireEvent.click(screen.getByRole('button', { name: '锁定答案并核对' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存回答并安排下次复习' }));
+    await waitFor(() => {
+      const saved = JSON.parse(window.localStorage.getItem('ninegrid.learning.v1') ?? '{}');
+      expect(saved.reviews[0].history[0].answer).toBe('重新写一遍第一张的完整答案。');
+      expect(saved.reviews[1].history).toHaveLength(0);
+    });
+  });
+
+  it('keeps the displayed earliest due question and locked answer on the default review path', async () => {
+    let state = createInitialState();
+    state.campaign = NUMPY_DEMO_CAMPAIGN;
+    state.progress = createProgressForCampaign(state.campaign);
+    const [first, second] = state.campaign.stages[0].tasks;
+    for (const item of [first, second]) {
+      state = completeTask(setEvidence(state, item.id, '我写出了预测，核对程序结果，并用数组每一维的长度解释了答案。'),
+        item.id, 'self', new Date('2020-01-01T00:00:00Z'));
+    }
+    state.reviews[0].dueAt = '2020-01-05T00:00:00.000Z';
+    window.localStorage.setItem('ninegrid.learning.v1', exportState(state));
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: /复习信号室/ }));
+    expect(screen.getByRole('heading', { name: second.recallQuestion })).toBeTruthy();
+    const answer = screen.getByRole('textbox', { name: '闭卷回忆答案' }) as HTMLTextAreaElement;
+    fireEvent.change(answer, { target: { value: '这是第二张卡的独立回答。' } });
+    fireEvent.click(screen.getByRole('button', { name: '锁定答案并核对' }));
+    expect(answer.readOnly).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: '保存回答并安排下次复习' }));
+    await waitFor(() => {
+      const saved = JSON.parse(window.localStorage.getItem('ninegrid.learning.v1')!);
+      expect(saved.reviews[0].history).toEqual([]);
+      expect(saved.reviews[1].history[0].answer).toBe('这是第二张卡的独立回答。');
+    });
+  });
+
+  it('submits a diagnostic as a checked self-assessment and waits for the account receipt', async () => {
+    const initial = { ...createInitialState(), campaign: NUMPY_DEMO_CAMPAIGN, progress: createProgressForCampaign(NUMPY_DEMO_CAMPAIGN) };
+    const first = initial.campaign.stages[0].tasks[0];
+    const season = { id: '00000000-0000-4000-8000-000000000001', revision: 1, state: initial, lifecycleStatus: 'active' };
+    const respond = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
+    const calls: Array<{ revision: number; taskId: string; verification: string }> = [];
+    let saved = initial;
+    let revision = 1;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/status') return respond({ configured: false, model: 'offline', accounts: true });
+      if (url === '/api/auth/me') return respond({ user: { id: 'learner-1', email: 'a@example.invalid' } });
+      if (url === '/api/auth/csrf') return respond({ token: 'fixture' });
+      if (url === '/api/seasons') return respond({ seasons: [season], currentSeasonId: season.id, selectionRevision: 1 });
+      if (url === '/api/generation-drafts') return respond({ drafts: [] });
+      if (url === '/api/inventory') return respond({ items: [] });
+      if (url === '/api/wallet') return respond({ wallets: [], ledger: [] });
+      if (url === `/api/seasons/${season.id}` && init?.method === 'PUT') {
+        saved = JSON.parse(String(init.body)).state;
+        return respond({ season: { ...season, revision: ++revision, state: saved } });
+      }
+      if (url === `/api/seasons/${season.id}/settle`) {
+        calls.push(JSON.parse(String(init?.body)));
+        return respond({ error: 'UNCONFIRMED' }, 503);
+      }
+      return respond({}, 404);
+    });
+    const view = render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: '今日节目表' }));
+    fireEvent.click(screen.getByRole('button', { name: '这部分已经会了' }));
+    const diagnostic = '这个数组沿第一个维度求和之后，结果会保留三列，我可以逐个值解释计算方式。';
+    fireEvent.change(await screen.findByRole('textbox', { name: '两分钟诊断回答' }), { target: { value: diagnostic } });
+    fireEvent.click(screen.getByRole('button', { name: '我达到标准 · 记录诊断通关' }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(saved.progress[first.id]).toMatchObject({ evidence: diagnostic, selfChecked: true });
+    expect(saved.progress[first.id].status).not.toBe('completed');
+    expect(calls[0]).toMatchObject({ verification: 'self', taskId: first.id });
+    expect(calls[0].revision).toBeGreaterThan(1);
+    expect(screen.queryByText(/诊断通过 · 已记录掌握/)).toBeNull();
+    expect(await screen.findByText(/行动未能结算/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '我达到标准 · 记录诊断通关' }));
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1].revision).toBe(calls[0].revision);
+    expect(saved.attempts?.[first.id]).toHaveLength(1);
+    view.unmount();
+  });
+
+  it('keeps an unreadable guest archive until overwrite is explicitly enabled', async () => {
+    window.localStorage.setItem('ninegrid.learning.v1', '{');
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: '今日节目表' }));
+    fireEvent.click(screen.getByRole('button', { name: '这部分已经会了' }));
+    const answer = '我能写出这个例子的输入和输出，并且会给出一步一步的检查过程。';
+    fireEvent.change(await screen.findByRole('textbox', { name: '两分钟诊断回答' }), { target: { value: answer } });
+    const submit = () => fireEvent.click(screen.getByRole('button', { name: '我达到标准 · 记录诊断通关' }));
+    submit();
+    expect(await screen.findByText('行动未能结算')).toBeTruthy();
+    expect(window.localStorage.getItem('ninegrid.learning.v1')).toBe('{');
+    expect(screen.getByRole('button', { name: '导出原始旧存档' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '我已备份旧存档，允许使用新存档' }));
+    submit();
+    expect(await screen.findByText(/诊断通过 · 已记录掌握/)).toBeTruthy();
+    const saved = JSON.parse(window.localStorage.getItem('ninegrid.learning.v1')!);
+    expect(saved.progress[saved.campaign.stages[0].tasks[0].id]).toMatchObject({ status: 'completed', evidence: answer });
   });
 
   it('runs a short mastery diagnostic instead of silently removing a branch', async () => {

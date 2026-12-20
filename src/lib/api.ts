@@ -1,24 +1,28 @@
-let accountMode: Promise<boolean> | undefined;
+type ServiceStatus = { accounts: boolean; configured: boolean; model: string };
+let accountMode: boolean | undefined;
 
-async function accountsEnabled(): Promise<boolean> {
-  accountMode ??= fetch('/api/status', { credentials: 'same-origin' }).then(async response => {
-    if (!response.ok) return false;
-    const status = await response.json() as { accounts?: unknown };
-    return status.accounts === true;
-  }).catch(() => false);
-  return accountMode;
+export async function detectService(signal?: AbortSignal): Promise<ServiceStatus> {
+  accountMode = undefined;
+  const response = await fetch('/api/status', { credentials: 'same-origin', cache: 'no-store', signal });
+  if (!response.ok) throw new Error('服务状态暂不可用');
+  const status = await response.json();
+  if (typeof status?.accounts !== 'boolean') throw new Error('未能确认服务模式');
+  signal?.throwIfAborted();
+  accountMode = status.accounts;
+  return { accounts: status.accounts, configured: status.configured === true,
+    model: typeof status.model === 'string' ? status.model : 'deepseek-flash' };
 }
 
 export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
-  const method = (init.method ?? 'GET').toUpperCase();
-  const headers = new Headers(init.headers);
-  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' && await accountsEnabled()) {
-    const csrf = await fetch('/api/auth/csrf', { credentials: 'same-origin', signal: init.signal });
-    if (csrf.ok) {
-      const payload = await csrf.json() as { token?: unknown };
-      if (typeof payload.token !== 'string' || !payload.token) throw new Error('CSRF token response was invalid');
-      headers.set('x-csrf-token', payload.token);
-    }
+  const request = input instanceof Request ? input : undefined;
+  const method = (init.method ?? request?.method ?? 'GET').toUpperCase();
+  const headers = new Headers(init.headers ?? request?.headers);
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && (accountMode ?? (await detectService(init.signal ?? undefined)).accounts)) {
+    const csrf = await fetch('/api/auth/csrf', { credentials: 'same-origin', signal: init.signal, cache: 'no-store' });
+    if (!csrf.ok) throw new Error('无法核对会话，请重新登录或稍后重试');
+    const payload = await csrf.json() as { token?: unknown };
+    if (typeof payload?.token !== 'string' || !payload.token.trim()) throw new Error('会话校验失败，请重试');
+    headers.set('x-csrf-token', payload.token);
   }
   return fetch(input, { ...init, headers, credentials: 'same-origin' });
 }

@@ -1,9 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, BookOpen, Check, ChevronRight, Eye, EyeOff, Fingerprint, Layers3, LoaderCircle, LockKeyhole, Mail, ShieldCheck, Target } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { isStorageOwner } from '../lib/storage';
 import './AccountGate.css';
 
-export interface AccountUser { id: string; email: string; createdAt: string }
+export interface AccountUser { id: string; email: string; createdAt?: string }
+
+export function isAccountUser(value: unknown): value is AccountUser {
+  const user = value as Partial<AccountUser> | null;
+  return isStorageOwner(user?.id) && typeof user?.email === 'string' && !!user.email.trim() &&
+    (user.createdAt === undefined || typeof user.createdAt === 'string');
+}
 
 export function AccountGate({ onAuthenticated }: { onAuthenticated(user: AccountUser): void }) {
   const [mode, setMode] = useState<'login' | 'register'>('login');
@@ -31,7 +38,8 @@ export function AccountGate({ onAuthenticated }: { onAuthenticated(user: Account
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error === 'ACCOUNT_EXISTS' ? '该邮箱已注册，请切换到登录。' : payload.error === 'INVALID_CREDENTIALS' ? '邮箱或密码不正确，请重新输入。' : response.status === 429 ? '尝试次数过多，请稍后重试。' : response.status >= 500 ? '账号服务暂时不可用，请稍后重试。' : '登录未完成，请检查邮箱与密码后重试。');
       if (controller.signal.aborted) return;
-      onAuthenticated(payload.user as AccountUser);
+      if (!isAccountUser(payload?.user)) throw new Error('账号信息无法核对，请重新登录。');
+      onAuthenticated(payload.user);
     } catch (reason) { if (!controller.signal.aborted) setError(reason instanceof TypeError ? '暂时无法连接账号服务，请检查网络后重试。' : reason instanceof Error ? reason.message : '暂时无法连接账号服务。'); }
     finally { if (!controller.signal.aborted) setBusy(false); if (request.current === controller) request.current = null; }
   };

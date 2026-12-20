@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ExternalLink, PlayCircle, Youtube } from 'lucide-react';
+import { ExternalLink, PlayCircle, Video } from 'lucide-react';
 import type { DailySchedule, Task } from '../../shared/types';
 import type { VerifiedVideo, YouTubeSearchResult } from '../../server/youtube';
 import { apiFetch } from '../lib/api';
@@ -32,7 +32,7 @@ export function YouTubeResources({ task, budgetMinutes, schedule, language = 'mi
   const fallbackQuery = `${task.title} ${language === 'zh' ? '中文' : language === 'en' ? 'beginner tutorial' : 'tutorial'}`;
   const fallbackUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(fallbackQuery)}`;
   return <section className="youtube-resources" aria-label="本任务视频资源">
-    <header><span><Youtube size={16}/> 任务视频情报</span><small>只在本任务内检索 · 不自动播放</small></header>
+    <header><span><Video size={16} aria-hidden="true"/> 任务视频情报</span><small>只在本任务内检索 · 不自动播放</small></header>
     <p>建议看前：先读本任务目标。视频时间计入 {budgetMinutes} 分钟{schedule ? '今日总' : '可用'}预算，剩余 {Math.max(0, budgetMinutes - usedMinutes)} 分钟；可显式替换本任务讲解，必做练习和复习会保留。看完仍需完成独立练习。</p>
     {status === 'loading' && <div role="status">正在检索并核验候选视频元数据…</div>}
     {status === 'error' && <div className="youtube-fallback"><p>视频检索请求失败；没有视频被标记为已核验。</p><a href={fallbackUrl} target="_blank" rel="noopener noreferrer">搜索：{fallbackQuery}<ExternalLink size={13}/></a></div>}
