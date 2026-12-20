@@ -251,6 +251,65 @@ describe('NumPy learning flow in the interface', () => {
     });
   });
 
+  function previewFixture(replayOnOtherDevice = false) {
+    const initial = { ...createInitialState(), campaign: NUMPY_DEMO_CAMPAIGN, progress: createProgressForCampaign(NUMPY_DEMO_CAMPAIGN) };
+    const season = { id: '00000000-0000-4000-8000-000000000001', revision: 1, state: initial, lifecycleStatus: 'active' };
+    const draft = {
+      id: '00000000-0000-4000-8000-000000000002', revision: 7, status: 'awaiting-confirmation', batches: {},
+      input: { goal: '已完成的合成课程目标，等待确认', level: 'beginner', dailyMinutes: 15, days: 3, ultimateReward: '验收成品' },
+      rulesVersion: 4, finalCampaign: { ...NUMPY_DEMO_CAMPAIGN, id: 'saved-preview', title: '服务器保存的另一份课程' },
+    };
+    const calls: Array<{ url: string; data: Record<string, unknown> }> = [];
+    const reply = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/status') return reply({ configured: false, model: 'offline', accounts: true });
+      if (url === '/api/auth/me') return reply({ user: { id: 'learner-1', email: 'fixture@example.invalid' } });
+      if (url === '/api/auth/csrf') return reply({ token: 'fixture' });
+      if (url === '/api/seasons' && init?.method !== 'POST') return reply({ seasons: [season], currentSeasonId: season.id, selectionRevision: 1 });
+      if (url === '/api/generation-drafts') return reply({ drafts: [draft] });
+      if (url === '/api/inventory') return reply({ items: [] });
+      if (url === '/api/wallet') return reply({ wallets: [], ledger: [] });
+      if (init?.method === 'POST' && (url === '/api/seasons' || url.endsWith('/activate'))) {
+        const data = JSON.parse(String(init.body));
+        calls.push({ url, data });
+        const created = { ...season, id: 'new-season', state: data.state ?? { ...initial, campaign: draft.finalCampaign } };
+        return reply({ season: created, selectionRevision: 2, currentSeasonId: replayOnOtherDevice ? season.id : created.id, idempotent: replayOnOtherDevice });
+      }
+      return reply({}, 404);
+    });
+    return { calls, draft };
+  }
+
+  it('creates the previewed example without activating an unrelated restored draft', async () => {
+    const { calls } = previewFixture();
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: '恢复生成草稿' }));
+    fireEvent.click(screen.getByRole('button', { name: '预览离线 NumPy 示例' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认蓝图并开始' }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].url).toBe('/api/seasons');
+    expect(calls[0].data).toMatchObject({ state: { campaign: { title: NUMPY_DEMO_CAMPAIGN.title } } });
+    expect(await screen.findByRole('button', { name: '恢复生成草稿' })).toBeTruthy();
+  });
+
+  it('binds activation to the displayed revision and respects a newer current season on replay', async () => {
+    const { calls, draft } = previewFixture(true);
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: '恢复生成草稿' }));
+    const accept = screen.getByRole('button', { name: '确认蓝图并开始' });
+    fireEvent.click(accept);
+    fireEvent.click(accept);
+    await waitFor(() => expect(calls.length).toBeGreaterThan(0));
+    expect(calls).toEqual([{
+      url: '/api/generation-drafts/' + draft.id + '/activate',
+      data: { selectionRevision: 1, draftRevision: 7, campaignId: 'saved-preview', expectedUserId: 'learner-1' },
+    }]);
+    expect(await screen.findByText(/这份课程已创建，当前赛季已在其他设备变更/)).toBeTruthy();
+    expect(screen.queryByText('服务器保存的另一份课程')).toBeNull();
+    expect(screen.queryByRole('button', { name: '恢复生成草稿' })).toBeNull();
+  });
+
   it('submits a diagnostic as a checked self-assessment and waits for the account receipt', async () => {
     const initial = { ...createInitialState(), campaign: NUMPY_DEMO_CAMPAIGN, progress: createProgressForCampaign(NUMPY_DEMO_CAMPAIGN) };
     const first = initial.campaign.stages[0].tasks[0];

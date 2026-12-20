@@ -28,6 +28,7 @@ async function atCapacity(client: PoolClient, owner: string | undefined) {
 export function mountGenerationDraftRoutes(app: Express, { pool }: { pool: Pool }): void {
   app.get('/api/generation-drafts', async (req, res, next) => {
     try {
+      res.set('Cache-Control', 'private, no-store');
       await pool.query("DELETE FROM generation_drafts WHERE owner_user_id=$1 AND expires_at <= now() AND status <> 'activated'", [ownerOf(req)]);
       const result = await pool.query<DraftRow>(`SELECT * FROM generation_drafts
         WHERE owner_user_id=$1 AND status<>'activated' AND expires_at>now()
@@ -40,6 +41,9 @@ export function mountGenerationDraftRoutes(app: Express, { pool }: { pool: Pool 
     if (jsonBytes(req.body) > MAX_DRAFT_BYTES) { res.status(413).json({ code: 'DRAFT_TOO_LARGE', error: '课程草稿超过 2 MB 限额。请减少材料或拆成更小课程。' }); return; }
     const parsed = goalInputSchema.safeParse(req.body?.input);
     if (!parsed.success || req.body?.rulesVersion !== 4) { res.status(400).json({ code: 'INVALID_DRAFT', error: '草稿输入或课程规则版本无效。' }); return; }
+    if (req.body.expectedUserId !== undefined && req.body.expectedUserId !== ownerOf(req)) {
+      res.status(409).json({ code: 'ACCOUNT_CHANGED', error: '登录账号已变更，请重新读取草稿。' }); return;
+    }
     const requestedId: unknown = req.body.draftId;
     if (requestedId !== undefined && (typeof requestedId !== 'string' || !validId(requestedId))) {
       res.status(400).json({ code: 'INVALID_DRAFT' }); return;
@@ -134,6 +138,14 @@ export function mountGenerationDraftRoutes(app: Express, { pool }: { pool: Pool 
 
   app.post('/api/generation-drafts/:id/activate', async (req, res, next) => {
     if (!validId(req.params.id)) { res.status(404).json({ code: 'DRAFT_NOT_FOUND' }); return; }
+    const { expectedUserId, draftRevision, campaignId } = req.body ?? {};
+    if (expectedUserId !== undefined && expectedUserId !== ownerOf(req)) {
+      res.status(409).json({ code: 'ACCOUNT_CHANGED', error: '登录账号已变更，请重新读取草稿。' }); return;
+    }
+    if ((draftRevision !== undefined && (!Number.isSafeInteger(draftRevision) || draftRevision < 1))
+      || (campaignId !== undefined && (typeof campaignId !== 'string' || !campaignId))) {
+      res.status(400).json({ code: 'INVALID_DRAFT' }); return;
+    }
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -145,15 +157,26 @@ export function mountGenerationDraftRoutes(app: Express, { pool }: { pool: Pool 
       if (!draft) { await client.query('ROLLBACK'); res.status(404).json({ code: 'DRAFT_NOT_FOUND' }); return; }
       if (draft.activated_season_id) {
         const season = await client.query('SELECT id,campaign_id,title,revision,state,created_at,updated_at,lifecycle_status FROM seasons WHERE id=$1 AND owner_user_id=$2', [draft.activated_season_id, ownerOf(req)]);
+        if (season.rows[0] && campaignId !== undefined && campaignId !== season.rows[0].campaign_id) {
+          await client.query('ROLLBACK'); res.status(409).json({ code: 'DRAFT_TARGET_MISMATCH' }); return;
+        }
         if (season.rows[0]) { await client.query('COMMIT'); res.json({ season: season.rows[0], currentSeasonId: selection.rows[0]?.season_id ?? null, selectionRevision, idempotent: true }); return; }
       }
       if (req.body?.selectionRevision !== undefined && (!Number.isInteger(req.body.selectionRevision) || req.body.selectionRevision !== selectionRevision)) {
         await client.query('ROLLBACK'); res.status(409).json({ code: 'SEASON_SELECTION_CONFLICT', currentSeasonId: selection.rows[0]?.season_id ?? null, selectionRevision }); return;
       }
       if (draft.status !== 'awaiting-confirmation') { await client.query('ROLLBACK'); res.status(409).json({ code: 'DRAFT_NOT_READY' }); return; }
+      if (draftRevision !== undefined && draftRevision !== draft.revision) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ code: 'DRAFT_REVISION_CONFLICT', error: '这份草稿已更新，请重新预览后确认。' }); return;
+      }
       const checked = campaignSchema.safeParse(draft.final_campaign);
       if (!checked.success || checked.data.goal !== (draft.input as any).goal || checked.data.sourceMaterial !== (draft.input as any).sourceMaterial) { await client.query('ROLLBACK'); res.status(409).json({ code: 'DRAFT_TARGET_MISMATCH' }); return; }
       const submittedCampaign = checked.data as Campaign;
+      if (campaignId !== undefined && campaignId !== submittedCampaign.id) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ code: 'DRAFT_TARGET_MISMATCH', error: '课程与预览不一致，请重新读取草稿。' }); return;
+      }
       const input = draft.input as { goal: string; sourceMaterial?: string; desiredArtifact?: string; ultimateReward: string; language?: string };
       const rewardKey = createHash('sha256').update(JSON.stringify({ goal: input.goal.trim(), sourceMaterial: input.sourceMaterial?.trim() ?? '', desiredArtifact: input.desiredArtifact?.trim() ?? input.ultimateReward.trim(), language: input.language ?? 'mixed', version: 1 })).digest('hex');
       const finalTaskId = submittedCampaign.stages.at(-1)?.gateTaskIds?.[0];

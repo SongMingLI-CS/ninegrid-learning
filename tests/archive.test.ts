@@ -197,7 +197,16 @@ describe('server-owned learning archives', () => {
     await request(app).patch(`/api/generation-drafts/${id}`).set('x-test-user', owner).send({ revision: created.body.draft.revision, status: 'partial' }).expect(409).then(res => expect(res.body.code).toBe('DRAFT_REVISION_CONFLICT'));
     const ready = await request(app).patch(`/api/generation-drafts/${id}`).set('x-test-user', owner).send({ revision: firstDevice.body.draft.revision, status: 'awaiting-confirmation', finalCampaign: campaign }).expect(200);
     expect(ready.body.draft.status).toBe('awaiting-confirmation');
-    const first = await request(app).post(`/api/generation-drafts/${id}/activate`).set('x-test-user', owner).expect(201);
+    const activate = (changes: Record<string, unknown> = {}) => request(app)
+      .post('/api/generation-drafts/' + id + '/activate').set('x-test-user', owner)
+      .send({ draftRevision: ready.body.draft.revision, campaignId: campaign.id, expectedUserId: owner, ...changes });
+    await activate({ expectedUserId: other }).expect(409);
+    await activate({ draftRevision: firstDevice.body.draft.revision }).expect(409);
+    await activate({ campaignId: 'different-course' }).expect(409);
+    expect((await pool.query('SELECT id FROM seasons WHERE owner_user_id=$1', [owner])).rows).toHaveLength(0);
+    const first = await activate().expect(201);
+    await activate({ campaignId: 'different-course' }).expect(409);
+    expect((await activate().expect(200)).body.idempotent).toBe(true);
     const again = await request(app).post(`/api/generation-drafts/${id}/activate`).set('x-test-user', owner).expect(200);
     expect(again.body.idempotent).toBe(true);
     expect(again.body.season.id).toBe(first.body.season.id);
