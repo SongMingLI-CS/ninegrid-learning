@@ -285,3 +285,41 @@
 .economy-page .econ-error, .economy-page .econ-notice { flex-wrap: wrap; }
 .profile-metrics article { flex-wrap: wrap; }
 }
+
+/* Keep the task, deadline and answer together once the learner has entered. */
+.challenge-page { max-width: 1180px; margin-inline: auto; overflow-wrap: anywhere; }
+.challenge-page .challenge-hero { flex-wrap: wrap; gap: 12px; }
+.challenge-page .challenge-hero > div { flex: 1 1 410px; }
+.challenge-page .challenge-hero > strong { flex: 0 1 auto; padding: 9px 12px; }
+.challenge-page .challenge-hero.playing { padding-block: 12px; }
+.challenge-page .econ-secondary { margin: 0; }
+.challenge-page .challenge-entry, .challenge-page .challenge-history { max-width: none; }
+.challenge-page .active-challenge { margin: 20px auto; padding: clamp(16px, 3vw, 32px); }
+.challenge-meta, .challenge-meta time { display: flex; align-items: center; gap: 6px; }
+.challenge-meta { justify-content: space-between; flex-wrap: wrap; color: var(--blue-dark); font-size: 14px; }
+.challenge-meta span { background: var(--blue-light); border-radius: 8px; padding: 5px 9px; font-weight: 600; }
+.challenge-meta time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.active-challenge h2 { margin: 14px 0 6px; scroll-margin-block-start: 80px; }
+.active-challenge .challenge-prompt { white-space: pre-line; line-height: 1.6; margin: 0 0 16px; color: var(--ink); }
+.active-challenge textarea { width: 100%; min-width: 0; font-size: 16px; font-weight: 400; }
+.active-challenge textarea:read-only { background: var(--blue-light); }
+.active-challenge #answer-help { font-size: 13px; margin-block: 6px; }
+.challenge-confirm { border-top: 1px solid var(--line); margin-top: 15px; padding-top: 10px; }
+.challenge-confirm .abandon { color: var(--red); border-color: currentColor; }
+.challenge-page .challenge-result > button { margin-top: 14px; }
+.challenge-page .challenge-task > div { min-width: 0; }
+.challenge-page .challenge-history article { align-items: center; }
+.challenge-page .challenge-tiers > button { border-radius: 14px; }
+.challenge-page .challenge-tiers > button > div span { border-radius: 6px; }
+.challenge-page .challenge-fee svg { flex: none; }
+@media (max-width: 740px) {
+  .challenge-page .challenge-hero { flex-direction: row; gap: 8px; padding-block: 12px; }
+  .challenge-page .challenge-hero > div { flex-basis: 100%; }
+  .challenge-page .challenge-hero > strong { background: transparent; padding: 0; border: 0; flex: 1 1 130px; align-self: center; font-size: 13px; }
+  .challenge-page .challenge-hero button { font-size: 13px; padding-inline: 8px; }
+  .challenge-page .challenge-tiers { grid-template-columns: 1fr; }
+  .challenge-page .active-challenge { margin: 10px 0; padding: 13px; }
+  .challenge-meta { font-size: 13px; }
+  .challenge-page .challenge-actions { flex-direction: column; }
+  .challenge-page .challenge-actions button { flex: none; width: 100%; }
+}

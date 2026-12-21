@@ -10,7 +10,8 @@ const plans = Object.entries(CHALLENGES).map(([id, value]) => ({
 
 function season(id: string, ids: string[], lifecycleStatus = 'active') {
   const tasks = ids.map(key => ({
-    id: key, title: '任务' + key, brief: '练习' + key, minutes: 12, prerequisites: [],
+    id: key, title: '任务' + key, brief: '练习' + key, minutes: 12, prerequisites: [] as string[],
+    acceptance: '核对形状', objectives: [{ text: '区分行和列' }],
   }));
   return { id, title: '课程' + id, lifecycleStatus, state: { campaign: { stages: [{ tasks }] }, progress: {} } };
 }
@@ -107,4 +108,238 @@ describe('challenge entry', () => {
       expect(entries).toHaveLength(0);
     }
   );
+});
+
+type HistoryRow = {
+  id: string; season_id: string; task_id: string; tier: string; status: string;
+  entry_fee: number; prompt: string; deadline_at: string; evidence?: string | null;
+  evaluation?: { feedback: string; score: number; gaps: string[]; nextStep: string };
+};
+
+const activeRun: HistoryRow = {
+  id: 'this-run', season_id: 'A', task_id: 'one', tier: 'ordinary', status: 'active',
+  entry_fee: 100000, prompt: '构造一张表。\n分别说明行和列。', deadline_at: '2030-03-04T09:00:00Z',
+};
+const answerText = '我写出了一个三行两列的数组，分别按行和按列核对各自的合计数。';
+
+function runFixture(initial: HistoryRow[] = [activeRun]) {
+  const writes: {path: string; body?: unknown}[] = [];
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  const state = {
+    rows: initial, balance: 1900000, reads: 0, unavailable: false,
+    post: async (_path: string): Promise<Response> => { throw new Error('lost response'); },
+  };
+  const course = season('A', ['one', 'prereq-code']);
+  const [task, prerequisite] = course.state.campaign.stages[0].tasks;
+  task.prerequisites = ['prereq-code'];
+  prerequisite.title = '读取表格';
+  course.state.progress = { 'prereq-code': { status: 'completed' } };
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (init?.method === 'POST') {
+      writes.push({ path, body: init.body ? JSON.parse(String(init.body)) : undefined });
+      return state.post(path);
+    }
+    switch (path) {
+      case '/api/challenges': return json({ tiers: plans });
+      case '/api/seasons': return json({ seasons: [course], currentSeasonId: 'A' });
+      case '/api/wallet': return json({ wallets: [{ currency: 'learning-coin', balance: state.balance }] });
+      case '/api/challenges/history':
+        state.reads++;
+        return state.unavailable ? new Response('Unavailable', { status: 503 }) : json({ challenges: state.rows });
+      case '/api/status': return json({ accounts: true, configured: false });
+      case '/api/auth/csrf': return json({ token: 'synthetic' });
+      default: throw new Error('Unexpected challenge request');
+    }
+  }));
+  render(<ChallengesScreen account="" onExit={() => {}} onLogout={() => {}} onNavigate={() => {}} />);
+  return { state, writes, json };
+}
+
+const answerField = () => screen.findByRole<HTMLTextAreaElement>('textbox', { name: '你的解释或成果' });
+const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name });
+const readAgain = async () => {
+  fireEvent.click(button('刷新挑战状态'));
+  await waitFor(() => expect(button('刷新挑战状态').disabled).toBe(false));
+};
+
+describe('challenge recovery and readable states', () => {
+  afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+  it('shows the prerequisite title and suggested time without an unavailable hint count', async () => {
+    runFixture([]);
+    await screen.findByText('普通学习挑战');
+    expect(screen.queryByText(/先修.*读取表格/)).toBeTruthy();
+    expect(screen.queryByText(/prereq-code/)).toBeNull();
+    expect(screen.queryByText(/建议用时 20 分钟/)).toBeTruthy();
+    expect(screen.queryByText(/提示 \d+ 次/)).toBeNull();
+  });
+
+  it('recovers an entry whose reply was lost from history, without another debit', async () => {
+    const { state, writes } = runFixture([]);
+    state.post = async () => {
+      state.rows = [activeRun];
+      throw new Error('network lost after commit');
+    };
+    await screen.findByText('普通学习挑战');
+    fireEvent.click(confirmEntry());
+    await answerField();
+    expect(screen.queryByText(/ORDINARY|· ACTIVE|network lost/)).toBeNull();
+    expect(screen.getByRole('heading', { name: '任务one' })).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(writes.map(row => row.path)).toEqual(['/api/challenges/enter']);
+    expect(state.reads).toBe(2);
+  });
+
+  it('blocks a second entry on an unconfirmed response until a successful status check', async () => {
+    const { state, writes } = runFixture([]);
+    state.post = async () => {
+      state.unavailable = true;
+      return new Response('<html>ignored</html>', { status: 502 });
+    };
+    await screen.findByText('普通学习挑战');
+    fireEvent.click(confirmEntry());
+    await screen.findByRole('alert');
+    expect(confirmEntry().disabled).toBe(true);
+    state.unavailable = false;
+    state.rows = [activeRun];
+    await readAgain();
+    await answerField();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(writes).toHaveLength(1);
+  });
+
+  it('preserves the draft on same-run refresh and looks up the exact settled run', async () => {
+    const { state, writes } = runFixture();
+    const field = await answerField();
+    fireEvent.change(field, { target: { value: answerText } });
+    await readAgain();
+    expect((await answerField()).value).toBe(answerText);
+    state.rows = [{ ...activeRun, id: 'elsewhere', status: 'failed' }, {
+      ...activeRun, status: 'passed', evaluation: { score: 85, feedback: '已通过交叉检查', gaps: [], nextStep: '继续练习' },
+    }];
+    await readAgain();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByText(/已通过交叉检查/)).toBeTruthy();
+    expect(writes).toHaveLength(0);
+  });
+
+  it('does not attach the unsent draft to another run when the original drops out of history', async () => {
+    const { state, writes } = runFixture();
+    fireEvent.change(await answerField(), { target: { value: answerText } });
+    state.rows = [{ ...activeRun, id: 'unrelated', task_id: 'other' }];
+    await readAgain();
+    expect(screen.queryByRole('alert')).toBeTruthy();
+    expect((await answerField()).value).toBe(answerText);
+    expect(button('提交并请求验收').disabled).toBe(true);
+    expect(button('放弃本局').disabled).toBe(true);
+    expect(writes).toHaveLength(0);
+  });
+
+  it('confirms a lost submit by reading history and never automatically resubmits', async () => {
+    const { state, writes } = runFixture();
+    state.post = async () => {
+      state.rows = [{ ...activeRun, status: 'failed' }];
+      throw new Error('lost after settlement');
+    };
+    fireEvent.change(await answerField(), { target: { value: answerText } });
+    fireEvent.click(button('提交并请求验收'));
+    await screen.findByText('挑战未通过');
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(writes).toEqual([{ path: '/api/challenges/this-run/submit', body: { evidence: answerText } }]);
+  });
+
+  it('does not promise a refund on evaluation errors without a matching terminal record', async () => {
+    const { state, writes, json } = runFixture();
+    state.post = async () => {
+      state.rows = [{ ...activeRun, status: 'evaluating', evidence: answerText }];
+      return json({ error: 'CHALLENGE_EVALUATION_INVALID' }, 502);
+    };
+    fireEvent.change(await answerField(), { target: { value: answerText } });
+    fireEvent.click(button('提交并请求验收'));
+    await screen.findByRole('button', { name: '用原答案重试' });
+    expect(screen.queryByText(/已退款|已退回|已自动退回|EVALUATION_INVALID/)).toBeNull();
+    expect((await answerField()).readOnly).toBe(true);
+    expect(screen.queryByRole('button', { name: '放弃本局' })).toBeNull();
+    state.rows = [{ ...activeRun, status: 'technical_refund' }];
+    state.balance = 2000000;
+    await readAgain();
+    expect(screen.getByText(/已退款|已退回/)).toBeTruthy();
+    expect(screen.getByText(/2,000,000/)).toBeTruthy();
+    expect(writes).toHaveLength(1);
+  });
+
+  it('retries only the locked, unmodified evidence and accepts the matching result', async () => {
+    const original = '  ' + answerText + '\n';
+    const { state, writes, json } = runFixture([{ ...activeRun, status: 'evaluating', evidence: original }]);
+    const field = await answerField();
+    expect(field.readOnly).toBe(true);
+    expect(field.value).toBe(original);
+    state.post = async () => {
+      state.rows = [{ ...activeRun, status: 'passed' }];
+      return json({ challenge: { id: activeRun.id, status: 'passed' } });
+    };
+    expect(writes).toHaveLength(0);
+    fireEvent.click(button('用原答案重试'));
+    await screen.findByText('挑战通过');
+    expect(writes).toEqual([{ path: '/api/challenges/this-run/submit', body: { evidence: original } }]);
+  });
+
+  it('requires deliberate confirmation before abandoning and recovers a lost reply', async () => {
+    const { state, writes } = runFixture();
+    state.post = async () => {
+      state.rows = [{ ...activeRun, status: 'abandoned' }];
+      throw new Error('lost');
+    };
+    fireEvent.change(await answerField(), { target: { value: answerText } });
+    fireEvent.click(button('放弃本局'));
+    fireEvent.click(button('继续作答'));
+    expect(writes).toHaveLength(0);
+    expect((await answerField()).value).toBe(answerText);
+    fireEvent.click(button('放弃本局'));
+    fireEvent.click(button('确认放弃'));
+    await screen.findByText('已放弃本局');
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(writes.map(row => row.path)).toEqual(['/api/challenges/this-run/abandon']);
+  });
+});
+
+describe('settled challenge history', () => {
+  afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+  it('opens the result after a full reload without writing or losing the list', async () => {
+    const { writes } = runFixture([{ ...activeRun, status: 'passed', evaluation: {
+      score: 82, feedback: '形状正确', gaps: ['缺少示意图'], nextStep: '补上图例',
+    } }]);
+    fireEvent.click(await screen.findByRole('button', { name: '查看结果' }));
+    expect(screen.getByText(/形状正确/)).toBeTruthy();
+    expect(screen.getByText(/区分行和列/)).toBeTruthy();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    fireEvent.click(button('返回挑战列表'));
+    expect(screen.queryByRole('button', { name: '查看结果' })).toBeTruthy();
+    expect(writes).toHaveLength(0);
+  });
+
+  it('keeps the confirmed terminal result if a subsequent history read goes backwards', async () => {
+    const { state, writes } = runFixture();
+    await answerField();
+    state.rows = [{ ...activeRun, status: 'technical_refund' }];
+    await readAgain();
+    expect(screen.getByText(/入场费已退回/)).toBeTruthy();
+    state.rows = [activeRun];
+    await readAgain();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeTruthy();
+    expect(writes).toHaveLength(0);
+  });
+
+  it('keeps unknown run states read-only instead of showing a fresh purchase', async () => {
+    const { writes } = runFixture([{ ...activeRun, status: 'unknown' }]);
+    await screen.findByRole('alert');
+    expect(screen.queryByText(/unknown/)).toBeNull();
+    const charge = screen.queryByRole<HTMLButtonElement>('button', { name: /确认参加/ });
+    expect(charge?.disabled ?? true).toBe(true);
+    expect(writes).toHaveLength(0);
+  });
 });
