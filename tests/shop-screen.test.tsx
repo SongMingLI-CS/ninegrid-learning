@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BOXES, ECONOMY_VERSION, formatHafverCoins, poolExpectedRecovery, poolTotals } from '../shared/economy';
+import { BOXES, CHALLENGES, ECONOMY_VERSION, formatHafverCoins, poolExpectedRecovery, poolTotals } from '../shared/economy';
+import { ChallengesScreen } from '../src/components/ChallengesScreen';
 import { ShopScreen } from '../src/components/ShopScreen';
 
 const calls: Array<{url:string;body?:any}> = [];
@@ -52,5 +53,54 @@ describe('independent safe shop page',()=>{
     const purchases=calls.filter(call=>call.url==='/api/shop/purchase');
     expect(purchases).toHaveLength(1);expect(purchases[0].body.quantity).toBe(1);
     expect(calls.filter(call=>call.url==='/api/shop')).toHaveLength(2);
+  });
+});
+
+describe('challenge reward estimates', () => {
+  afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+  const tiers = Object.entries(CHALLENGES).map(([id, tier]) => ({
+    id, ...tier, rewardExpectedRecovery: poolExpectedRecovery(tier.pool), poolTotal: poolTotals(tier.pool),
+  }));
+
+  function showChallenges(rows: unknown[], balance = 2_000_000) {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      switch (String(input)) {
+        case '/api/challenges': return response({ tiers: rows });
+        case '/api/seasons': return response({ seasons: [] });
+        case '/api/wallet': return response({ wallets: [{ currency: 'learning-coin', balance }] });
+        case '/api/challenges/history': return response({ challenges: [] });
+        default: throw new Error(`Unexpected request: ${input}`);
+      }
+    }));
+    render(<ChallengesScreen account="" onExit={() => {}} onLogout={() => {}} onNavigate={() => {}} />);
+  }
+
+  it('rounds fractional reward estimates for each tier and labels them as approximate', async () => {
+    expect(tiers.some(tier => !Number.isInteger(tier.rewardExpectedRecovery))).toBe(true);
+    showChallenges(tiers);
+    await screen.findByText(tiers[0].title);
+    for (const tier of tiers) {
+      const card = screen.getByRole('button', { name: new RegExp(tier.title) });
+      const coins = formatHafverCoins(Math.round(tier.rewardExpectedRecovery));
+      expect(card.textContent).toContain(`奖励池回收期望 约 ${coins} 币`);
+      expect(card.textContent).toContain(`${formatHafverCoins(tier.entryFee)} 币`);
+    }
+    expect(screen.queryByText(/金额超出安全范围/)).toBeNull();
+  });
+
+  it('distinguishes missing or invalid estimates from a genuine zero', async () => {
+    const values = [undefined, null, -0.1, Number.MAX_SAFE_INTEGER + 1, '100', 0];
+    showChallenges(values.map((rewardExpectedRecovery, id) => ({ ...tiers[0], id, rewardExpectedRecovery })));
+    await screen.findAllByText(tiers[0].title);
+    expect(screen.getAllByText('奖励池回收期望 暂不可用')).toHaveLength(values.length - 1);
+    expect(screen.getByText(`奖励池回收期望 约 ${formatHafverCoins(0)} 币`)).toBeTruthy();
+  });
+
+  it('keeps strict whole-coin checks on wallet balances and entry fees', async () => {
+    showChallenges([{ ...tiers[0], entryFee: 12.5 }], 50.5);
+    await screen.findByText(tiers[0].title);
+    expect(screen.getByText('哈弗币 · 金额超出安全范围')).toBeTruthy();
+    expect(screen.getByText('金额超出安全范围 币')).toBeTruthy();
   });
 });
