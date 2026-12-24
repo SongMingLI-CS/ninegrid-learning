@@ -323,3 +323,7 @@
   .challenge-page .challenge-actions { flex-direction: column; }
   .challenge-page .challenge-actions button { flex: none; width: 100%; }
 }
+
+.challenge-draft-conflict { margin-block: 14px; padding: 12px 14px; background: var(--soft); border: 1px solid var(--line); border-radius: 12px; }
+.challenge-draft-conflict summary { cursor: pointer; font-weight: 600; }
+.challenge-draft-conflict pre { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12rem; overflow: auto; }

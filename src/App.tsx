@@ -1,3 +1,4 @@
+import { clearChallengeDrafts } from './lib/challengeDraft';
 import { checkActive, operationId as createOperationId, requestSignal } from './lib/browserSupport';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -1410,8 +1411,15 @@ function App() {
 
   const logout = async () => {
     try {
-      const response = await apiFetch('/api/auth/logout', { method: 'POST' });
-      if (!response.ok) throw new Error('退出登录失败');
+      if (!accountUser) return;
+      const response = await apiFetch('/api/auth/logout', {
+        method: 'POST', headers: { 'x-expected-user-id': accountUser.id }, signal: requestSignal(15000),
+      });
+      if (response.status === 409) throw new Error('账号已切换，未退出其他账号。请刷新页面。');
+      if (!response.ok && response.status !== 401) throw new Error('退出登录失败');
+      if (!clearChallengeDrafts(accountUser.id)) {
+        flash({ title: '已退出登录', body: '无法清理挑战草稿，请关闭此标签页。', tone: 'warning' });
+      }
       seasonSwitchSequence.current += 1; seasonSelectionQueue.current = Promise.resolve(); seasonSelectionRevisionRef.current = 0; setCurrentSeasonId('');
       archiveRequest.current?.abort(); activeRequest.current?.abort(); serverArchive.current = null; serverHydrated.current = false;
       setState(loaded.isNew ? switchCampaign(loaded.state, NUMPY_DEMO_CAMPAIGN) : loaded.state);
@@ -1467,7 +1475,7 @@ function App() {
     return <Suspense fallback={<main className="account-gate"><div className="account-panel">正在打开页面…</div></main>}>
       {tab==='inventory' ? <WarehouseScreen key={accountUser.id} userId={accountUser.id} account={accountUser.email} onExit={exitStandalone} onLogout={()=>void logout()}/> :
        tab==='shop' ? <ShopScreen key={accountUser.id} userId={accountUser.id} account={accountUser.email} onExit={exitStandalone} onLogout={()=>void logout()} onNavigate={navigateRoute}/> :
-       tab==='challenges' ? <ChallengesScreen account={accountUser.email} onExit={exitStandalone} onLogout={()=>void logout()} onNavigate={navigateRoute}/> :
+       tab==='challenges' ? <ChallengesScreen key={accountUser.id} userId={accountUser.id} account={accountUser.email} onExit={exitStandalone} onLogout={()=>void logout()} onNavigate={navigateRoute}/> :
        <ProfileScreen key={accountUser.id} account={accountUser.email} currentSeasonId={currentSeasonId} onExit={exitStandalone} onLogout={()=>void logout()} onNavigate={navigateRoute} onCreateSeason={()=>{navigateRoute('/');setGoalOpen(true);}} onSelectSeason={switchServerSeason} onContinueSeason={continueProfileSeason} onFlushSeason={flushProfileSeason} onLifecycleChanged={applyLifecycle}/>}</Suspense>;
   }
 

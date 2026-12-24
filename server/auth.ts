@@ -26,6 +26,11 @@ function publicUser(row: { id: string; email: string; created_at: Date | string 
 
 export function requireAuthenticated(req: Request, res: Response, next: express.NextFunction): void {
   if (!req.session.userId) { res.status(401).json({ error: 'AUTH_REQUIRED' }); return; }
+  const expected = req.get('x-expected-user-id');
+  if (expected !== undefined && expected !== req.session.userId) {
+    res.status(409).json({ code: 'ACCOUNT_CHANGED', error: '登录账号已变更，请重新核对。' });
+    return;
+  }
   next();
 }
 
@@ -91,7 +96,7 @@ export function mountAuthRoutes(app: Express, { pool }: AuthOptions): void {
     } catch (error) { next(error); }
   });
 
-  router.post('/logout', (req, res, next) => {
+  router.post('/logout', requireAuthenticated, (req, res, next) => {
     const secure = req.session.cookie.secure === true;
     req.session.destroy(error => {
       if (error) { next(error); return; }

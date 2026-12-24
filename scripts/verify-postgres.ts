@@ -389,6 +389,14 @@ try {
   const imported = await a.post('/api/legacy-import').set('x-csrf-token', await csrf(a)).send({ archives: [legacy] }).expect(201);
   const repeated = await a.post('/api/legacy-import').set('x-csrf-token', await csrf(a)).send({ archives: [legacy] }).expect(200); assert.equal(repeated.body.duplicate, true);
   assert.deepEqual(repeated.body.seasonIds, imported.body.seasonIds); results.push('legacy import repeat is idempotent');
+  await b.get('/api/challenges/history').set('x-expected-user-id', userA.id).expect(409);
+  await b.post('/api/challenges/enter').set('x-expected-user-id', userA.id)
+    .set('x-csrf-token', await csrf(b)).send(retryEntry).expect(409);
+  await b.post('/api/auth/logout').set('x-expected-user-id', userA.id)
+    .set('x-csrf-token', await csrf(b)).expect(409);
+  await b.get('/api/challenges/history').expect(200);
+  await a.get('/api/challenges/history').set('x-expected-user-id', userA.id).expect(200);
+  results.push('Stale account headers cannot read or mutate challenge data after a session switch');
   await verifyChallengeRetries(pool, userA.id, firstRun, retryEntry, async (session, path, body) => {
     const agent = sessions[session];
     return agent.post(path).set('x-csrf-token', await csrf(agent)).send(body);

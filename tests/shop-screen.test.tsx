@@ -73,7 +73,7 @@ describe('challenge reward estimates', () => {
         default: throw new Error(`Unexpected request: ${input}`);
       }
     }));
-    render(<ChallengesScreen account="" onExit={() => {}} onLogout={() => {}} onNavigate={() => {}} />);
+    render(<ChallengesScreen userId="synthetic" account="" onExit={() => {}} onLogout={() => {}} onNavigate={() => {}} />);
   }
 
   it('rounds fractional reward estimates for each tier and labels them as approximate', async () => {

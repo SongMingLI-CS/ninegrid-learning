@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CHALLENGES, poolExpectedRecovery } from '../shared/economy';
+import { clearChallengeDrafts, readChallengeDraft, saveChallengeDraft } from '../src/lib/challengeDraft';
 import { ChallengesScreen } from '../src/components/ChallengesScreen';
 
 const plans = Object.entries(CHALLENGES).map(([id, value]) => ({
@@ -36,7 +37,7 @@ function renderEntry(seasons: ReturnType<typeof season>[], currentSeasonId?: str
       default: throw new Error('Unexpected request in the challenge fixture');
     }
   }));
-  render(<ChallengesScreen account="" onExit={() => {}} onLogout={() => {}} onNavigate={() => {}} />);
+  render(<ChallengesScreen userId="user-a" account="" onExit={() => {}} onLogout={() => {}} onNavigate={() => {}} />);
   return entries;
 }
 
@@ -45,7 +46,7 @@ const selectTask = () => screen.getByLabelText<HTMLSelectElement>('选择已解�
 const selectSeason = () => screen.getByLabelText<HTMLSelectElement>('参加赛季');
 
 describe('challenge entry', () => {
-  afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); sessionStorage.clear(); });
 
   it('previews the sole available task and only debits after explicit confirmation', async () => {
     const entries = renderEntry([season('A', ['one'])]);
@@ -122,11 +123,11 @@ const activeRun: HistoryRow = {
 };
 const answerText = '我写出了一个三行两列的数组，分别按行和按列核对各自的合计数。';
 
-function runFixture(initial: HistoryRow[] = [activeRun]) {
+function runFixture(initial: HistoryRow[] = [activeRun], userId = "user-a") {
   const writes: {path: string; body?: unknown}[] = [];
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
   const state = {
-    rows: initial, balance: 1900000, reads: 0, unavailable: false,
+    rows: initial, balance: 1900000, reads: 0, unavailable: false, changed: false,
     post: async (_path: string): Promise<Response> => { throw new Error('lost response'); },
   };
   const course = season('A', ['one', 'prereq-code']);
@@ -146,13 +147,14 @@ function runFixture(initial: HistoryRow[] = [activeRun]) {
       case '/api/wallet': return json({ wallets: [{ currency: 'learning-coin', balance: state.balance }] });
       case '/api/challenges/history':
         state.reads++;
+        if (state.changed) return json({ code: "ACCOUNT_CHANGED" }, 409);
         return state.unavailable ? new Response('Unavailable', { status: 503 }) : json({ challenges: state.rows });
       case '/api/status': return json({ accounts: true, configured: false });
       case '/api/auth/csrf': return json({ token: 'synthetic' });
       default: throw new Error('Unexpected challenge request');
     }
   }));
-  render(<ChallengesScreen account="" onExit={() => {}} onLogout={() => {}} onNavigate={() => {}} />);
+  render(<ChallengesScreen key={userId} userId={userId} account="" onExit={() => {}} onLogout={() => {}} onNavigate={() => {}} />);
   return { state, writes, json };
 }
 
@@ -164,7 +166,7 @@ const readAgain = async () => {
 };
 
 describe('challenge recovery and readable states', () => {
-  afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); sessionStorage.clear(); });
 
   it('shows the prerequisite title and suggested time without an unavailable hint count', async () => {
     runFixture([]);
@@ -306,7 +308,7 @@ describe('challenge recovery and readable states', () => {
 });
 
 describe('settled challenge history', () => {
-  afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); sessionStorage.clear(); });
 
   it('opens the result after a full reload without writing or losing the list', async () => {
     const { writes } = runFixture([{ ...activeRun, status: 'passed', evaluation: {
@@ -341,5 +343,166 @@ describe('settled challenge history', () => {
     const charge = screen.queryByRole<HTMLButtonElement>('button', { name: /确认参加/ });
     expect(charge?.disabled ?? true).toBe(true);
     expect(writes).toHaveLength(0);
+  });
+});
+
+describe('tab-scoped challenge drafts', () => {
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); sessionStorage.clear(); });
+
+  it('restores exact whitespace after remount only for the same account, run, course, task and tier', async () => {
+    runFixture();
+    const exact = '  ' + answerText + '\n';
+    fireEvent.change(await answerField(), { target: { value: exact } });
+    expect(screen.getByText(/已暂存在此标签页/)).toBeTruthy();
+    for (const [owner, run] of [
+      ['user-b', activeRun], ['user-a', { ...activeRun, id: 'other' }],
+      ['user-a', { ...activeRun, season_id: 'another' }], ['user-a', { ...activeRun, task_id: 'other' }],
+      ['user-a', { ...activeRun, tier: 'confidential' }],
+    ] as const) {
+      cleanup();
+      runFixture([run], owner);
+      expect((await answerField()).value).toBe('');
+    }
+    cleanup();
+    const { writes } = runFixture();
+    expect((await answerField()).value).toBe(exact);
+    expect(screen.getByText(/已恢复此标签页的草稿/)).toBeTruthy();
+    fireEvent.change(await answerField(), { target: { value: '' } });
+    expect(sessionStorage.length).toBe(0);
+    expect(writes).toHaveLength(0);
+  });
+
+  it('reads on foreground and never submits a local draft for a locked answer from another session', async () => {
+    const { state, writes } = runFixture();
+    const other = answerText + ' 另一端先交卷。';
+    fireEvent.change(await answerField(), { target: { value: answerText } });
+    state.rows = [{ ...activeRun, status: 'evaluating', evidence: other }];
+    fireEvent(document, new Event('visibilitychange'));
+    await screen.findByText('此标签页有另一份未提交的草稿');
+    expect((await answerField()).value).toBe(other);
+    expect((await answerField()).readOnly).toBe(true);
+    expect(writes).toHaveLength(0);
+    state.rows = [{ ...activeRun, status: 'passed', evidence: other }];
+    await readAgain();
+    fireEvent.click(screen.getByText('此标签页有另一份未提交的草稿'));
+    expect(screen.getByText(answerText)).toBeTruthy();
+    fireEvent.click(button('清除此草稿'));
+    expect(sessionStorage.length).toBe(0);
+    expect(writes).toHaveLength(0);
+  });
+
+  it('removes confirmed and abandoned drafts, even if the original response was lost', async () => {
+    for (const status of ['passed', 'failed', 'technical_refund', 'abandoned']) {
+      runFixture();
+      fireEvent.change(await answerField(), { target: { value: answerText } });
+      expect(sessionStorage.length).toBe(1);
+      cleanup();
+      runFixture([{ ...activeRun, status, evidence: status === 'abandoned' ? null : answerText }]);
+      await screen.findByRole('button', { name: '查看结果' });
+      expect(sessionStorage.length).toBe(0);
+      cleanup();
+    }
+  });
+
+  it('keeps text editable when storage fails and keeps the warning through a same-run refresh', async () => {
+    const { writes } = runFixture();
+    const field = await answerField();
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota'); });
+    fireEvent.change(field, { target: { value: answerText } });
+    await readAgain();
+    expect((await answerField()).value).toBe(answerText);
+    expect(screen.getByText(/无法在此标签页保存草稿/)).toBeTruthy();
+    expect(button('提交并请求验收').disabled).toBe(false);
+    expect(writes).toHaveLength(0);
+  });
+
+  it('keeps the newest in-memory conflict through repeated refreshes with storage full', async () => {
+    const { state, writes } = runFixture();
+    const field = await answerField();
+    fireEvent.change(field, { target: { value: '初版' } });
+    const blocked = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw Error('quota'); });
+    fireEvent.change(field, { target: { value: answerText } });
+    state.rows = [{ ...activeRun, status: 'evaluating', evidence: answerText + '已交卷' }];
+    await readAgain();
+    await readAgain();
+    expect(screen.getByText(answerText)).toBeTruthy();
+    blocked.mockRestore();
+    state.rows = [{ ...state.rows[0], status: 'passed' }];
+    await readAgain();
+    expect(readChallengeDraft('user-a', activeRun)).toBe(answerText);
+    fireEvent.click(screen.getByText('此标签页有另一份未提交的草稿'));
+    fireEvent.click(button('清除此草稿'));
+    await readAgain();
+    expect(screen.queryByText(answerText)).toBeNull();
+    expect(writes).toHaveLength(0);
+  });
+
+  it('preserves a draft for copying when the deadline passes before delivery', async () => {
+    const { state } = runFixture();
+    fireEvent.change(await answerField(), { target: { value: answerText } });
+    state.rows = [{ ...activeRun, status: 'failed', evidence: null }];
+    await readAgain();
+    expect(screen.getByText(/服务器未记录这份答案/)).toBeTruthy();
+    expect(readChallengeDraft('user-a', activeRun)).toBe(answerText);
+    expect(screen.queryByRole('textbox')).toBeNull();
+  });
+
+  it('blocks ambiguous, missing and changed history without clearing the local draft', async () => {
+    const { state, writes } = runFixture();
+    fireEvent.change(await answerField(), { target: { value: answerText } });
+    for (const rows of [[], [activeRun, activeRun], [{ ...activeRun, deadline_at: 'invalid' }],
+      [{ ...activeRun, deadline_at: '2030-03-04T09:01:00Z' }], [{ ...activeRun, status: 'evaluating' }]]) {
+      state.rows = rows;
+      await readAgain();
+      expect(screen.getByRole('alert')).toBeTruthy();
+      expect(button('提交并请求验收').disabled).toBe(true);
+      expect((await answerField()).value).toBe(answerText);
+      expect(readChallengeDraft('user-a', activeRun)).toBe(answerText);
+    }
+    expect(writes).toHaveLength(0);
+  });
+
+  it('does not restore or overwrite an invalid identity', async () => {
+    runFixture();
+    fireEvent.change(await answerField(), { target: { value: answerText } });
+    const key = sessionStorage.key(0)!;
+    const invalid = JSON.stringify({ identity: 'someone-else', answer: 'private' });
+    sessionStorage.setItem(key, invalid);
+    cleanup();
+    runFixture();
+    expect((await answerField()).value).toBe('');
+    expect(screen.getByText(/无法在此标签页保存草稿/)).toBeTruthy();
+    fireEvent.change(await answerField(), { target: { value: answerText } });
+    expect(sessionStorage.getItem(key)).toBe(invalid);
+  });
+
+  it('clears only the signed-out account and never restores an answer before confirmed history', async () => {
+    saveChallengeDraft('user-a', activeRun, answerText);
+    saveChallengeDraft('user-b', activeRun, 'other draft');
+    sessionStorage.setItem('unrelated', 'unchanged');
+    expect(clearChallengeDrafts('user-a')).toBe(true);
+    expect(readChallengeDraft('user-a', activeRun)).toBe('');
+    expect(readChallengeDraft('user-b', activeRun)).toBe('other draft');
+    expect(sessionStorage.getItem('unrelated')).toBe('unchanged');
+    const { writes } = runFixture([], 'user-b');
+    await screen.findByText('普通学习挑战');
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(writes).toHaveLength(0);
+  });
+
+  it('disables writes when a different account is now signed in', async () => {
+    const { state, writes } = runFixture();
+    fireEvent.change(await answerField(), { target: { value: answerText } });
+    state.changed = true;
+    await readAgain();
+    expect(screen.getByRole('alert').textContent).toContain('重新登录原账号');
+    expect(button('提交并请求验收').disabled).toBe(true);
+    expect((await answerField()).value).toBe(answerText);
+    expect(writes).toHaveLength(0);
+    for (const [path, options] of vi.mocked(fetch).mock.calls) {
+      if (!String(path).startsWith('/api/auth') && path !== '/api/status') {
+        expect(new Headers(options?.headers).get('x-expected-user-id')).toBe('user-a');
+      }
+    }
   });
 });
