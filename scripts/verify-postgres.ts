@@ -87,15 +87,39 @@ const pg = {
     finally { await unlink(secretFile); }
   },
   async start() {
-    pgProcess = spawn(join(bin, `postgres${extension}`), ['-D', join(root, 'cluster'), '-p', String(port), '-c', 'listen_addresses=127.0.0.1', '-c', 'shared_buffers=32MB'], { cwd: root, windowsHide: true, stdio: 'ignore' });
+    // Only TCP on the loopback address is used. Distribution binaries may
+    // otherwise require write access to a system Unix socket directory.
+    const child = spawn(join(bin, `postgres${extension}`), [
+      '-D', join(root, 'cluster'), '-p', String(port), '-c', 'listen_addresses=127.0.0.1',
+      '-c', 'unix_socket_directories=', '-c', 'shared_buffers=32MB',
+    ], { cwd: root, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    pgProcess = child;
+    let diagnostic = '';
+    let failed: Error | undefined;
+    const capture = (chunk: Buffer) => { diagnostic = (diagnostic + chunk.toString()).slice(-2000); };
+    child.stderr.on('data', capture);
+    child.once('error', error => { failed = error; });
     for (let i = 0; i < 100; i++) {
+      if (failed || child.exitCode !== null || child.signalCode !== null) {
+        pgProcess = undefined;
+        throw new Error(`PostgreSQL exited during startup: ${failed?.message ?? diagnostic}`);
+      }
       const probe = new Pool({ connectionString: url('postgres'), connectionTimeoutMillis: 200 });
-      try { await probe.query('SELECT 1'); await probe.end(); return; } catch { await probe.end(); await new Promise(done => setTimeout(done, 200)); }
+      try {
+        const result = await probe.query('SHOW unix_socket_directories');
+        assert.equal(result.rows[0].unix_socket_directories, '');
+        child.stderr.off('data', capture);
+        child.stderr.resume();
+        return;
+      } catch (error) {
+        if (error instanceof assert.AssertionError) throw error;
+        await new Promise(done => setTimeout(done, 200));
+      } finally { await probe.end(); }
     }
-    throw new Error('Native PostgreSQL failed to start');
+    throw new Error('Native PostgreSQL failed to start: ' + diagnostic);
   },
   async stop() {
-    if (!pgProcess) return;
+    if (!pgProcess || pgProcess.exitCode !== null || pgProcess.signalCode !== null) return;
     await execute(join(bin, `pg_ctl${extension}`), ['-D', join(root, 'cluster'), '-m', 'fast', '-w', 'stop'], { cwd: root }); pgProcess = undefined;
   },
   async createDatabase(name: string) { const admin = observePool(new Pool({ connectionString: url('postgres') })); try { await admin.query(`CREATE DATABASE ${name}`); } finally { await admin.end(); } },
