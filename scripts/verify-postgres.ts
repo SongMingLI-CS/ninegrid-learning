@@ -14,6 +14,7 @@ import sharp from 'sharp';
 import { createApp } from '../server/app';
 import { runMigrations } from '../server/db';
 import { verifyCompetingReviews, verifyReviewReceipts } from './verify-review-receipts';
+import { delayedChallengeReply, verifyChallengeRetries } from './verify-challenge-retries';
 import { verifyTradeReceipts } from './verify-trade-receipts';
 import { learningStateSchema } from '../shared/schema';
 import { evidenceHash, persistEvaluation, taskEvidence } from '../server/archive';
@@ -112,6 +113,10 @@ const provider: typeof fetch = async (_url, init) => {
   const body = JSON.parse(String(init?.body));
   const content = body.messages[1].content;
   const system=String(body.messages[0].content??'');
+  if (system.includes('paid, optional learning challenge')) {
+    const delayed = await delayedChallengeReply();
+    if (delayed) return delayed;
+  }
   if(system.includes('paid, optional learning challenge')&&failChallengeProvider){challengeProviderFailureCalls++;return new Response(JSON.stringify({error:{message:'simulated provider outage'}}),{status:503});}
   visualBytes = Array.isArray(content) && content.some((item: { type?: string; image_url?: { url?: string } }) => item.type === 'image_url' && item.image_url?.url?.startsWith('data:image/webp;base64,'));
   const output=system.includes('paid, optional learning challenge')?{passed:true,score:92,feedback:'Mocked evaluation: answer explains the requested transformation and checks the resulting shape.',gaps:[],nextStep:'Try a second input.'}:system.includes('rigorous learning assessor')?{passed:true,score:92,feedback:'Mocked evidence check.',gaps:[],nextStep:'Continue.'}:{ recognizedText: '2 × 3', analysis: 'Two rows and three columns.', uncertainties: [], nextStep: 'Predict a new shape.' };
@@ -355,7 +360,9 @@ try {
   const challengeSeason=(await b.post('/api/seasons').set('x-csrf-token',await csrf(b)).send({state:newState({...NUMPY_DEMO_CAMPAIGN,id:randomUUID()})}).expect(201)).body.season;
   const challengeTask=challengeSeason.state.campaign.stages[0].tasks[0];const challengeEntry=await b.post('/api/challenges/enter').set('x-csrf-token',await csrf(b)).send({seasonId:challengeSeason.id,taskId:challengeTask.id,tier:'ordinary'}).expect(201);const challengeAnswer='For a 3 by 2 array, summing axis 0 combines rows and returns two column totals. I checked the shape and computed values using a small concrete input.';
   const challengePass=await b.post(`/api/challenges/${challengeEntry.body.challenge.id}/submit`).set('x-csrf-token',await csrf(b)).send({evidence:challengeAnswer}).expect(200);assert.equal(challengePass.body.challenge.status,'passed');assert.equal(challengePass.body.challenge.evaluation.score,92);const wonId=challengePass.body.challenge.rewardItem.itemId;assert.equal(Number((await pool.query('SELECT quantity FROM inventory_items WHERE user_id=$1 AND item_id=$2',[userB.id,wonId])).rows[0].quantity),1);await b.post(`/api/challenges/${challengeEntry.body.challenge.id}/submit`).set('x-csrf-token',await csrf(b)).send({evidence:challengeAnswer}).expect(200);assert.equal(Number((await pool.query('SELECT quantity FROM inventory_items WHERE user_id=$1 AND item_id=$2',[userB.id,wonId])).rows[0].quantity),1);
-  await pool.query("UPDATE wallets SET balance=balance+2000000 WHERE user_id=$1 AND currency='learning-coin'",[userA.id]);const techSeason=(await a.post('/api/seasons').set('x-csrf-token',await csrf(a)).send({state:newState({...NUMPY_DEMO_CAMPAIGN,id:randomUUID()})}).expect(201)).body.season;const techTask=techSeason.state.campaign.stages[0].tasks[0];const techEntry=await a.post('/api/challenges/enter').set('x-csrf-token',await csrf(a)).send({seasonId:techSeason.id,taskId:techTask.id,tier:'ordinary'}).expect(201);const balanceAfterEntry=Number((await pool.query("SELECT balance FROM wallets WHERE user_id=$1 AND currency='learning-coin'",[userA.id])).rows[0].balance);failChallengeProvider=true;const techResponse=await a.post(`/api/challenges/${techEntry.body.challenge.id}/submit`).set('x-csrf-token',await csrf(a)).send({evidence:challengeAnswer}).expect(502);failChallengeProvider=false;assert.equal(techResponse.body.code,'CHALLENGE_TECHNICAL_REFUND');assert.equal((await pool.query('SELECT status FROM challenge_runs WHERE id=$1',[techEntry.body.challenge.id])).rows[0].status,'technical_refund');assert.equal(Number((await pool.query("SELECT balance FROM wallets WHERE user_id=$1 AND currency='learning-coin'",[userA.id])).rows[0].balance),balanceAfterEntry+100000);await a.post(`/api/challenges/${techEntry.body.challenge.id}/submit`).set('x-csrf-token',await csrf(a)).send({evidence:challengeAnswer}).expect(200);assert.equal(Number((await pool.query("SELECT balance FROM wallets WHERE user_id=$1 AND currency='learning-coin'",[userA.id])).rows[0].balance),balanceAfterEntry+100000);assert.equal(Number((await pool.query('SELECT count(*) FROM challenge_runs WHERE user_id=$1 AND status=\'technical_refund\'',[userA.id])).rows[0].count),1);const recoverySeason=(await a.post('/api/seasons').set('x-csrf-token',await csrf(a)).send({state:newState({...NUMPY_DEMO_CAMPAIGN,id:randomUUID()})}).expect(201)).body.season;await a.post('/api/challenges/enter').set('x-csrf-token',await csrf(a)).send({seasonId:recoverySeason.id,taskId:recoverySeason.state.campaign.stages[0].tasks[0].id,tier:'ordinary'}).expect(201);
+  await pool.query("UPDATE wallets SET balance=balance+2000000 WHERE user_id=$1 AND currency='learning-coin'",[userA.id]);const techSeason=(await a.post('/api/seasons').set('x-csrf-token',await csrf(a)).send({state:newState({...NUMPY_DEMO_CAMPAIGN,id:randomUUID()})}).expect(201)).body.season;const techTask=techSeason.state.campaign.stages[0].tasks[0];const techEntry=await a.post('/api/challenges/enter').set('x-csrf-token',await csrf(a)).send({seasonId:techSeason.id,taskId:techTask.id,tier:'ordinary'}).expect(201);const balanceAfterEntry=Number((await pool.query("SELECT balance FROM wallets WHERE user_id=$1 AND currency='learning-coin'",[userA.id])).rows[0].balance);failChallengeProvider=true;const techResponse=await a.post(`/api/challenges/${techEntry.body.challenge.id}/submit`).set('x-csrf-token',await csrf(a)).send({evidence:challengeAnswer}).expect(502);failChallengeProvider=false;assert.equal(techResponse.body.code,'CHALLENGE_TECHNICAL_REFUND');assert.equal((await pool.query('SELECT status FROM challenge_runs WHERE id=$1',[techEntry.body.challenge.id])).rows[0].status,'technical_refund');assert.equal(Number((await pool.query("SELECT balance FROM wallets WHERE user_id=$1 AND currency='learning-coin'",[userA.id])).rows[0].balance),balanceAfterEntry+100000);await a.post(`/api/challenges/${techEntry.body.challenge.id}/submit`).set('x-csrf-token',await csrf(a)).send({evidence:challengeAnswer}).expect(200);assert.equal(Number((await pool.query("SELECT balance FROM wallets WHERE user_id=$1 AND currency='learning-coin'",[userA.id])).rows[0].balance),balanceAfterEntry+100000);assert.equal(Number((await pool.query('SELECT count(*) FROM challenge_runs WHERE user_id=$1 AND status=\'technical_refund\'',[userA.id])).rows[0].count),1);const recoverySeason=(await a.post('/api/seasons').set('x-csrf-token',await csrf(a)).send({state:newState({...NUMPY_DEMO_CAMPAIGN,id:randomUUID()})}).expect(201)).body.season;
+  const retryEntry = { seasonId: recoverySeason.id, taskId: recoverySeason.state.campaign.stages[0].tasks[0].id, tier: 'ordinary' };
+  const firstRun = (await a.post('/api/challenges/enter').set('x-csrf-token', await csrf(a)).send(retryEntry).expect(201)).body.challenge.id;
   results.push('PostgreSQL challenge entry fee settles once; mocked server evaluation awards one catalog item; provider failure returns one technical refund without changing campaign progress');
   const anotherBrowser = request.agent(testOrigin);
   const browserCsrf = await csrf(anotherBrowser);
@@ -382,6 +389,11 @@ try {
   const imported = await a.post('/api/legacy-import').set('x-csrf-token', await csrf(a)).send({ archives: [legacy] }).expect(201);
   const repeated = await a.post('/api/legacy-import').set('x-csrf-token', await csrf(a)).send({ archives: [legacy] }).expect(200); assert.equal(repeated.body.duplicate, true);
   assert.deepEqual(repeated.body.seasonIds, imported.body.seasonIds); results.push('legacy import repeat is idempotent');
+  await verifyChallengeRetries(pool, userA.id, firstRun, retryEntry, async (session, path, body) => {
+    const agent = sessions[session];
+    return agent.post(path).set('x-csrf-token', await csrf(agent)).send(body);
+  });
+  results.push('Two sessions race entry, retry after the deadline, ignore superseded successes and failures, and settle a single fee, refund or reward');
   await verifyTradeReceipts(pool, userA.id, async (session, method, path, body) => {
     if (session === 'other') return b.get(path);
     const agent = sessions[session];
@@ -389,12 +401,59 @@ try {
     return agent.post(path).set('x-csrf-token', await csrf(agent)).send(body);
   });
   results.push('concurrent purchases, openings, sales and cancellation races preserve a single owner-scoped outcome');
-  const counts = async (p: Pool) => (await p.query('SELECT (SELECT count(*) FROM users) AS users,(SELECT count(*) FROM seasons) AS seasons,(SELECT count(*) FROM reward_ledger) AS rewards,(SELECT count(*) FROM review_receipts) AS receipts,(SELECT count(*) FROM trade_cancellations) AS cancellations,(SELECT count(*) FROM economy_operations) AS trades,(SELECT count(*) FROM inventory_sales) AS sales,(SELECT count(*) FROM attachments) AS attachments')).rows[0];
+  // An expired cookie must fail closed and cannot carry its old CSRF token into
+  // a new session. Use a separate account so other agents' sessions stay alive.
+  const expiring = request.agent(testOrigin);
+  const expiredUser = await register(expiring, 'expiry-test@example.test');
+  const oldToken = await csrf(expiring);
+  const expired = await pool.query(`UPDATE user_sessions SET expire=now()-interval '2 days'
+    WHERE sess->>'userId'=$1`, [expiredUser.id]);
+  assert.equal(expired.rowCount, 1);
+  await expiring.get('/api/challenges/history').expect(401);
+  assert.equal((await expiring.get('/api/auth/me').expect(200)).body.user, null);
+  await expiring.post('/api/auth/logout').set('x-csrf-token', oldToken).expect(403);
+  // Supertest takes its cookie snapshot when .post() is constructed.
+  const freshToken = await csrf(expiring);
+  await expiring.post('/api/auth/login').set('x-csrf-token', freshToken)
+    .send({ email: expiredUser.email, password: 'independent-test-passphrase-2026' }).expect(200);
+  assert.equal((await expiring.get('/api/auth/me').expect(200)).body.user.id, expiredUser.id);
+  await expiring.post('/api/auth/logout').set('x-csrf-token', oldToken).expect(403);
+  const previousEnv = process.env.NODE_ENV;
+  try {
+    // Loopback can serve built assets with a non-secure session cookie.
+    process.env.NODE_ENV = 'production';
+    const reply = await expiring.post('/api/auth/logout').set('x-csrf-token', await csrf(expiring)).expect(204);
+    const cleared = String(reply.headers['set-cookie']);
+    assert.match(cleared, /ninegrid\.sid=;.*Expires=Thu, 01 Jan 1970/i);
+    assert.doesNotMatch(cleared, /; Secure/i);
+  } finally {
+    if (previousEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousEnv;
+  }
+  await expiring.get('/api/wallet').expect(401);
+  assert.equal((await a.get('/api/auth/me').expect(200)).body.user.id, userA.id);
+  results.push('Expired and logged-out sessions cannot access archives; re-login rotates CSRF and logout clears the configured cookie without affecting another account');
+  // Check values as well as counts. Compare stable, ordered snapshots without
+  // putting answers, balances or individual receipts in the verification log.
+  const counts = async (p: Pool) => {
+    const tables = ['users', 'seasons', 'reward_ledger', 'review_receipts', 'trade_cancellations',
+      'economy_operations', 'inventory_sales', 'attachments', 'challenge_runs', 'wallets',
+      'inventory_items', 'inventory_acquisitions'] as const;
+    const snapshot: Record<string, { rows: number; sha256: string }> = {};
+    for (const table of tables) {
+      const { rows } = await p.query<{ record: string }>(
+        `SELECT to_jsonb(t)::text AS record FROM ${table} t ORDER BY to_jsonb(t)::text COLLATE "C"`);
+      const hash = createHash('sha256');
+      for (const row of rows) hash.update(row.record).update('\n');
+      snapshot[table] = { rows: rows.length, sha256: hash.digest('hex') };
+    }
+    return snapshot;
+  };
   const before = await counts(pool);
   await new Promise<void>(done => testServer!.close(() => done())); testServer = undefined;
   await appPool.end(); appPool = undefined;
   await pool.end(); await pg.stop(); await pg.start(); pool = observePool(new Pool({ connectionString: url('ninegrid_test') }));
-  assert.deepEqual(await counts(pool), before); results.push('native PostgreSQL restart preserves users, seasons, rewards and attachments');
+  assert.deepEqual(await counts(pool), before); results.push('native PostgreSQL restart preserves all 12 ordered table snapshots');
   const dump = join(root, 'backup.dump');
   const attachmentBackup = join(root, 'backup-attachments');
   const attachmentRestore = join(root, 'restored-attachments');
@@ -409,7 +468,7 @@ try {
   assert.deepEqual(await counts(restored), before);
   const files = await restored.query('SELECT storage_key,sha256 FROM attachments');
   for (const file of files.rows) assert.equal(createHash('sha256').update(await readFile(join(attachmentRestore, file.storage_key))).digest('hex'), file.sha256);
-  await restored.end(); results.push('pg_dump/pg_restore into independent database and separate attachment backup preserve counts and SHA-256 correspondence');
+  await restored.end(); results.push('independent pg_dump/pg_restore preserves 12 table digests and each separately restored attachment SHA-256');
   console.log(JSON.stringify({ database: 'native PostgreSQL', provider: 'mocked external AI', checks: results, artifacts: root }, null, 2));
   await writeFile(join(root, 'verification.json'), JSON.stringify({ checks: results, counts: before }, null, 2));
   if (process.argv.includes('--serve')) {

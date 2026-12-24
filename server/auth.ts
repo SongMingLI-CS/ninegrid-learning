@@ -92,9 +92,10 @@ export function mountAuthRoutes(app: Express, { pool }: AuthOptions): void {
   });
 
   router.post('/logout', (req, res, next) => {
+    const secure = req.session.cookie.secure === true;
     req.session.destroy(error => {
       if (error) { next(error); return; }
-      res.clearCookie('ninegrid.sid', { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production' });
+      res.clearCookie('ninegrid.sid', { httpOnly: true, sameSite: 'lax', secure });
       res.status(204).end();
     });
   });
