@@ -9,7 +9,7 @@ import type { Express } from 'express';
 
 // The harness stops the writer before taking any snapshot. Discover tables so
 // a later migration cannot silently fall outside the recovery comparison.
-export async function snapshot(pool: Pool) {
+export async function snapshot(pool: Pool, options: { emptySessions?: boolean } = {}) {
   const tables = await pool.query<{ tablename: string }>(
     "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename");
   const result: Record<string, { rows: number; sha256: string }> = {};
@@ -24,6 +24,10 @@ export async function snapshot(pool: Pool) {
   for (const table of ['schema_migrations', 'users', 'user_sessions', 'user_current_seasons',
     'user_profiles', 'inventory_item_preferences', 'generation_drafts', 'review_receipts', 'attachments',
     'season_collectible_claims', 'provider_attempts', 'trade_cancellations']) {
+    if (table === 'user_sessions' && options.emptySessions) {
+      assert.equal(result[table].rows, 0);
+      continue;
+    }
     assert(result[table]?.rows > 0, `No recovery fixture for ${table}`);
   }
   return result;

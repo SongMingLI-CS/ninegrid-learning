@@ -5,6 +5,9 @@
 node_modules
 dist
 coverage
+backups
+*.dump
+*.attachments.tar.gz
 output
 *.log
 data

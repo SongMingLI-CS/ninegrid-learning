@@ -16,6 +16,7 @@ import { runMigrations } from '../server/db';
 import { verifyCompetingReviews, verifyReviewReceipts } from './verify-review-receipts';
 import { delayedChallengeReply, verifyChallengeRetries } from './verify-challenge-retries';
 import { verifyProviderHttp, verifyProviderUsage } from './verify-provider-usage';
+import { verifyArchives } from './verify-archives';
 import { snapshot, verifyRestore } from './verify-recovery';
 import { verifyTradeReceipts } from './verify-trade-receipts';
 import { learningStateSchema } from '../shared/schema';
@@ -518,6 +519,10 @@ try {
   }
   results.push(`independent pg_dump/pg_restore preserves all ${tableCount} public table digests and each attachment size and SHA-256`);
   results.push('Restored login rejects the old cookie, retrieves current season, learning progress, drafts, profile, locked collection and image, and replays a purchase without changing business rows or the original database');
+  if (process.argv.includes('--archives')) {
+    await verifyArchives(pool, { root, port, password, tools: pgToolsDir });
+    results.push('Real shell backup and restore with a local Compose adapter, invalid set rejection, fresh private files only, invalidated sessions and byte corruption detected');
+  }
   console.log(JSON.stringify({ database: 'native PostgreSQL', provider: 'mocked external AI', checks: results, artifacts: root }, null, 2));
   await writeFile(join(root, 'verification.json'), JSON.stringify({ checks: results, counts: before }, null, 2));
   if (process.argv.includes('--serve')) {

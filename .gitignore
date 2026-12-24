@@ -3,6 +3,7 @@ dist/
 data/
 backups/
 *.dump
+*.attachments.tar.gz
 .env
 .env.*
 !.env.example

@@ -74,7 +74,7 @@ Ubuntu 部署使用独立 PostgreSQL 与持久附件卷；`APP_PORT` 默认仅�
 1. Ubuntu 安装 Docker Engine 与 Compose 插件；将仓库克隆到服务器，复制 `.env.example` 为 `.env`。
 2. 设置 `POSTGRES_PASSWORD`、`SESSION_SECRET`、`APP_ORIGIN`。密码与会话密钥必须换成随机值，可用 `openssl rand -hex 32` 生成；`APP_ORIGIN` 填实际 HTTPS 域名。按需配置 `DEEPSEEK_API_KEY`、`YOUTUBE_API_KEY`。
 3. 执行 `docker compose config --quiet` 检查配置，再执行 `docker compose up -d --build`。应用启动时自动迁移数据库；Nginx/Caddy 等 TLS 反向代理应转发到本机 `127.0.0.1:8787`。
-4. TLS 反向代理转发至 `127.0.0.1:8787`，并仅在确认可信代理跳数后设置 `TRUST_PROXY=1`。备份：`sh scripts/backup-db.sh ./backups`，会生成数据库、私有图片附件和校验文件。恢复到隔离的新数据库：`RESTORE_DB=ninegrid_restore sh scripts/restore-db.sh ./backups/文件.dump ./backups/附件.tar.gz`；脚本拒绝覆盖当前配置的应用数据库，并将附件恢复到单独目录。
+4. 仅在确认可信代理跳数后设置 `TRUST_PROXY=1`。按 [备份、验证和恢复](docs/recovery.md) 保存数据库、私有附件和校验清单。脚本先核对备份配对与摘要，再恢复到独立新库和目录，注销恢复库中的旧会话，逐件检查附件。不会自动切换应用。
 
 `npm run test:postgres` 在本机启动临时原生 PostgreSQL，并验证重复迁移、注册/登录、所有权隔离、存档读写、并发奖励、证据版本、私有附件、服务重启和独立库备份恢复；测试默认使用项目依赖中的 PostgreSQL。用 `PG_BIN_DIR` 选择其他版本的 `bin` 目录（需含 postgres、initdb、pg_ctl），例如 Ubuntu 的 `/usr/lib/postgresql/16/bin`。备份和恢复需要同主版本的 pg_dump 和 pg_restore，可用 `PG_TOOLS_DIR` 指定其目录。所有测试数据都写入新建的临时集群，版本不匹配会在初始化前退出。测试停止写入后自动枚举 public 下的全部普通表，校验重启和独立恢复前后的有序内容摘要，并检查每个附件的大小与 SHA-256。随后只在恢复副本里注销旧会话，重新登录并核对当前赛季、学习进度、三份草稿、资料、藏品偏好、附件下载和购买重试，验证原库与恢复库的业务行均未改变。Ubuntu 集成部署和真实 DeepSeek/YouTube 在线请求需分别报告；缺少外部密钥时不会把模拟测试描述成在线验证。浏览器端保留原始本机档案，确认导入时服务器会将旧成果记为自行完成，不采信旧钱包或 AI 标记。
 
