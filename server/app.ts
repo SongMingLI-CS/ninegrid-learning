@@ -6,6 +6,7 @@ import express, { type Request, type Response } from 'express';
 import session from 'express-session';
 import connectPgSimple from 'connect-pg-simple';
 import helmet from 'helmet';
+import { isLoopbackHttpOrigin } from './config';
 import type { Pool } from 'pg';
 import { z } from 'zod';
 import type { Campaign, DailySchedule, Evaluation, GoalInput, LearningState, LessonContent, Task } from '../shared/types';
@@ -132,10 +133,15 @@ export function createApp(options: Options = {}) {
   const resourceLimits = new Map<string, { count: number; resetAt: number }>();
 
   app.disable('x-powered-by');
-  app.use(helmet({ contentSecurityPolicy: { directives: { imgSrc: ["'self'", 'data:', 'https://i.ytimg.com'] } } }));
+  const appOrigin = options.auth?.appOrigin ?? process.env.APP_ORIGIN;
+  app.use(helmet({ contentSecurityPolicy: { directives: {
+    imgSrc: ["'self'", 'data:', 'https://i.ytimg.com'],
+    // WebKit otherwise upgrades even local scripts and styles to a nonexistent HTTPS listener.
+    ...(isLoopbackHttpOrigin(appOrigin) ? { upgradeInsecureRequests: null } : {}),
+  } } }));
   app.use((req, res, next) => {
     const origin = req.get('origin');
-    if ((req.path === '/api' || req.path.startsWith('/api/')) && origin && !allowedOrigin(origin, options.auth?.appOrigin ?? process.env.APP_ORIGIN)) {
+    if ((req.path === '/api' || req.path.startsWith('/api/')) && origin && !allowedOrigin(origin, appOrigin)) {
       sendError(res, 403, 'ORIGIN_FORBIDDEN');
       return;
     }

@@ -1,3 +1,13 @@
+export function isLoopbackHttpOrigin(value: string | undefined): boolean {
+  if (!value) return false;
+  try {
+    const url = new URL(value);
+    return value === url.origin && url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function sessionCookieIsSecure(production: boolean, appOrigin: string | undefined): boolean {
   if (!production) return false;
   if (!appOrigin) throw new Error('APP_ORIGIN must be configured in production');
