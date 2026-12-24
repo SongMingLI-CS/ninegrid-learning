@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes, randomUUID, createHash } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, readdir, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
@@ -16,6 +16,7 @@ import { runMigrations } from '../server/db';
 import { verifyCompetingReviews, verifyReviewReceipts } from './verify-review-receipts';
 import { delayedChallengeReply, verifyChallengeRetries } from './verify-challenge-retries';
 import { verifyProviderHttp, verifyProviderUsage } from './verify-provider-usage';
+import { snapshot, verifyRestore } from './verify-recovery';
 import { verifyTradeReceipts } from './verify-trade-receipts';
 import { learningStateSchema } from '../shared/schema';
 import { evidenceHash, persistEvaluation, taskEvidence } from '../server/archive';
@@ -164,7 +165,8 @@ try {
   assert.deepEqual(applied.rows.map(row => row.name), migrationFiles);
   results.push('four concurrent migration runners booted a fresh database, one ledger row per migration');
   results.push('real PostgreSQL migrations applied and repeatable');
-  process.env.UPLOAD_DIR = join(root, 'uploads');
+  // Never let an existing attachment setting redirect the test outside the fixture.
+  process.env.ATTACHMENT_DIRECTORY = process.env.UPLOAD_DIR = join(root, 'uploads');
   // Keep API traffic on its own pool so direct assertion queries cannot close
   // the pool backing request handlers during the real-PostgreSQL regression.
   appPool = observePool(new Pool({ connectionString: url('ninegrid_test'), max: 6 }));
@@ -367,7 +369,7 @@ try {
   results.push('PostgreSQL challenge entry fee settles once; mocked server evaluation awards one catalog item; provider failure returns one technical refund without changing campaign progress');
   const anotherBrowser = request.agent(testOrigin);
   const browserCsrf = await csrf(anotherBrowser);
-  await anotherBrowser.post('/api/auth/login').set('x-csrf-token', browserCsrf).send({ email: 'integration-a@example.com', password: 'independent-test-passphrase-2026' }).expect(200);
+  const previousLogin = await anotherBrowser.post('/api/auth/login').set('x-csrf-token', browserCsrf).send({ email: 'integration-a@example.com', password: 'independent-test-passphrase-2026' }).expect(200);
   assert.equal((await anotherBrowser.get(`/api/seasons/${season.id}`).expect(200)).body.season.state.progress[taskId].verification, 'ai');
   results.push('independent cookie session restores same account archive');
   await verifyReviewReceipts(pool, userA.id, season.id, taskId, async (method, url, body) => {
@@ -471,27 +473,29 @@ try {
   results.push('HTTP limits block a changed account, disabled provider and exhausted budget before dispatch. Only server-selected credentials and model reach the responder.');
   await verifyProviderUsage(pool, appPool!);
   results.push('Two API pools share account, service, concurrency, minute and UTC daily limits. Missing tokens stay unknown. One remaining slot admits only one of eight calls.');
-  // Check values as well as counts. Compare stable, ordered snapshots without
-  // putting answers, balances or individual receipts in the verification log.
-  const counts = async (p: Pool) => {
-    const tables = ['users', 'seasons', 'reward_ledger', 'review_receipts', 'trade_cancellations',
-      'economy_operations', 'inventory_sales', 'attachments', 'challenge_runs', 'wallets',
-      'inventory_items', 'inventory_acquisitions', 'provider_attempts'] as const;
-    const snapshot: Record<string, { rows: number; sha256: string }> = {};
-    for (const table of tables) {
-      const { rows } = await p.query<{ record: string }>(
-        `SELECT to_jsonb(t)::text AS record FROM ${table} t ORDER BY to_jsonb(t)::text COLLATE "C"`);
-      const hash = createHash('sha256');
-      for (const row of rows) hash.update(row.record).update('\n');
-      snapshot[table] = { rows: rows.length, sha256: hash.digest('hex') };
-    }
-    return snapshot;
+  await a.post('/api/inventory/preferences').set('x-csrf-token', await csrf(a)).send({
+    items: [{ itemId: exclusiveId, locked: true, showcased: true }],
+  }).expect(200);
+  const setCookie: string | string[] = previousLogin.headers['set-cookie'] ?? [];
+  const oldCookie = (Array.isArray(setCookie) ? setCookie : [setCookie])
+    .find(cookie => cookie.startsWith('ninegrid.sid='))?.split(';')[0];
+  assert(oldCookie);
+  await request(testOrigin).get('/api/wallet').set('Cookie', oldCookie).expect(200);
+  const sample = {
+    owner: userA.id, oldCookie, seasonId: season.id, taskId,
+    current: (await a.get('/api/seasons/current').expect(200)).body,
+    drafts: (await a.get('/api/generation-drafts').expect(200)).body.drafts,
+    exclusiveItem: exclusiveId, attachmentId: attachment.id, purchaseId: buyId, purchase: purchase.body.purchase,
   };
-  const before = await counts(pool);
+  assert(sample.current.currentSeasonId);
+  assert.equal(sample.drafts.length, 3);
   await new Promise<void>(done => testServer!.close(() => done())); testServer = undefined;
   await appPool.end(); appPool = undefined;
+  const before = await snapshot(pool);
+  const tableCount = Object.keys(before).length;
   await pool.end(); await pg.stop(); await pg.start(); pool = observePool(new Pool({ connectionString: url('ninegrid_test') }));
-  assert.deepEqual(await counts(pool), before); results.push('native PostgreSQL restart preserves all 13 ordered table snapshots');
+  assert.deepEqual(await snapshot(pool), before);
+  results.push(`native PostgreSQL restart preserves all ${tableCount} ordered public table snapshots`);
   const dump = join(root, 'backup.dump');
   const attachmentBackup = join(root, 'backup-attachments');
   const attachmentRestore = join(root, 'restored-attachments');
@@ -501,12 +505,19 @@ try {
   for (const file of await readdir(attachmentBackup)) await cp(join(attachmentBackup, file), join(attachmentRestore, file));
   const pgEnvironment = { ...process.env, PGPASSWORD: password };
   await execute(join(pgToolsDir, `pg_dump${extension}`), ['-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', '-d', 'ninegrid_test', '--format=custom', '--no-owner', '--file', dump], { env: pgEnvironment, cwd: pgToolsDir });
-  await execute(join(pgToolsDir, `pg_restore${extension}`), ['-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', '-d', 'ninegrid_restore', '--exit-on-error', '--no-owner', dump], { env: pgEnvironment, cwd: pgToolsDir });
+  await execute(join(pgToolsDir, `pg_restore${extension}`), ['-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', '-d', 'ninegrid_restore', '--exit-on-error', '--single-transaction', '--no-owner', dump], { env: pgEnvironment, cwd: pgToolsDir });
   const restored = observePool(new Pool({ connectionString: url('ninegrid_restore') }));
-  assert.deepEqual(await counts(restored), before);
-  const files = await restored.query('SELECT storage_key,sha256 FROM attachments');
-  for (const file of files.rows) assert.equal(createHash('sha256').update(await readFile(join(attachmentRestore, file.storage_key))).digest('hex'), file.sha256);
-  await restored.end(); results.push('independent pg_dump/pg_restore preserves 13 table digests and each separately restored attachment SHA-256');
+  try {
+    process.env.ATTACHMENT_DIRECTORY = attachmentRestore;
+    await runMigrations(restored);
+    await verifyRestore(restored, attachmentRestore, appFor(restored), before, sample);
+    assert.deepEqual(await snapshot(pool), before);
+  } finally {
+    process.env.ATTACHMENT_DIRECTORY = process.env.UPLOAD_DIR;
+    await restored.end();
+  }
+  results.push(`independent pg_dump/pg_restore preserves all ${tableCount} public table digests and each attachment size and SHA-256`);
+  results.push('Restored login rejects the old cookie, retrieves current season, learning progress, drafts, profile, locked collection and image, and replays a purchase without changing business rows or the original database');
   console.log(JSON.stringify({ database: 'native PostgreSQL', provider: 'mocked external AI', checks: results, artifacts: root }, null, 2));
   await writeFile(join(root, 'verification.json'), JSON.stringify({ checks: results, counts: before }, null, 2));
   if (process.argv.includes('--serve')) {
