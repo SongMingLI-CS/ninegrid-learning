@@ -366,6 +366,7 @@ describe('NumPy learning flow in the interface', () => {
       const url = String(input);
       if (url === '/api/status') return reply({ configured: false, model: 'offline', accounts: true });
       if (url === '/api/auth/me') return reply({ user: { id: 'learner-1', email: 'fixture@example.invalid' } });
+      expect(new Headers(init?.headers).get('x-expected-user-id')).toBe('learner-1');
       if (url === '/api/auth/csrf') return reply({ token: 'fixture' });
       if (url === '/api/seasons' && init?.method !== 'POST') return reply({ seasons: [season], currentSeasonId: season.id, selectionRevision: 1 });
       if (url === '/api/generation-drafts') return reply({ drafts: [draft] });

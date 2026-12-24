@@ -1,10 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { LearningState, RewardBundle } from '../../shared/types';
 import { formatHafverCoins } from '../../shared/economy';
-import { apiFetch } from '../lib/api';
+import { accountRequest } from '../lib/accountRequest';
 import './InventoryScreen.css';
 
 export interface InventoryScreenProps {
+  userId: string;
   seasons?: { id: string; title: string; state?: LearningState }[];
 }
 
@@ -39,8 +40,8 @@ function AcquisitionTime({ value }: { value: string }) {
 }
 function signed(value: number) { return `${value >= 0 ? '+' : ''}${value.toLocaleString('zh-CN')}`; }
 function signedCoins(value: number) { return `${value < 0 ? '−' : '+'}${formatHafverCoins(Math.abs(value))}`; }
-async function getPayload(path: string, signal: AbortSignal): Promise<Record<string, unknown>> {
-  const response = await apiFetch(path, { signal });
+async function getPayload(userId: string, path: string, signal: AbortSignal): Promise<Record<string, unknown>> {
+  const response = await accountRequest(userId, path, { signal });
   if (!response.ok) throw new Error(response.status === 401 ? '登录已失效，请重新登录后重试。' : `读取个人收藏失败（HTTP ${response.status}），请重试。`);
   const payload: unknown = await response.json();
   if (!payload || typeof payload !== 'object') throw new Error('收藏数据格式错误，请重试。');
@@ -48,7 +49,7 @@ async function getPayload(path: string, signal: AbortSignal): Promise<Record<str
 }
 
 /** Mount with key={accountId} so an account change clears data and aborts pending requests. */
-export function InventoryScreen({ seasons = [] }: InventoryScreenProps) {
+export function InventoryScreen({ userId, seasons = [] }: InventoryScreenProps) {
   const [load, setLoad] = useState<LoadState>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
   const [seasonFilter, setSeasonFilter] = useState('');
@@ -67,8 +68,8 @@ export function InventoryScreen({ seasons = [] }: InventoryScreenProps) {
     async function loadInventory() {
       try {
         const [wallet, inventory] = await Promise.all([
-          getPayload('/api/wallet', controller.signal),
-          getPayload('/api/inventory', controller.signal),
+          getPayload(userId, '/api/wallet', controller.signal),
+          getPayload(userId, '/api/inventory', controller.signal),
         ]);
         if (!Array.isArray(wallet.wallets) || !Array.isArray(wallet.ledger) || !Array.isArray(inventory.items)) {
           throw new Error('收藏数据格式错误，请重试。');
@@ -86,7 +87,7 @@ export function InventoryScreen({ seasons = [] }: InventoryScreenProps) {
     }
     void loadInventory();
     return () => { active = false; controller.abort(); };
-  }, [attempt]);
+  }, [attempt, userId]);
 
   useEffect(() => { if (selectedId) detailsRef.current?.focus(); }, [selectedId]);
 

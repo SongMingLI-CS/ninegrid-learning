@@ -24,15 +24,16 @@ afterEach(()=>{cleanup();api.mockReset()});
 describe('server profile actions',()=>{
  it('flushes the current answer before sending both lifecycle revisions and updates the application',async()=>{
   const flush=vi.fn(async()=>8),changed=vi.fn(async()=>{});
-  render(<ProfileScreen account="a@example.test" onExit={()=>{}} onLogout={()=>{}} onNavigate={()=>{}} onFlushSeason={flush} onLifecycleChanged={changed}/>);
+  render(<ProfileScreen userId="one" account="a@example.test" onExit={()=>{}} onLogout={()=>{}} onNavigate={()=>{}} onFlushSeason={flush} onLifecycleChanged={changed}/>);
   fireEvent.click((await screen.findAllByRole('button',{name:'暂停'}))[0]);
   await waitFor(()=>expect(changed).toHaveBeenCalled());
   const request=api.mock.calls.find(call=>String(call[0]).endsWith('/lifecycle'))!;
+  expect(api.mock.calls.every(call => new Headers(call[1].headers).get('x-expected-user-id') === 'one')).toBe(true);
   expect(JSON.parse(String(request[1].body))).toEqual({status:'paused',revision:8,selectionRevision:3});expect(flush).toHaveBeenCalledWith('a');expect(await screen.findByText('赛季已暂停，进度与奖励均保留。')).toBeTruthy();
  });
  it('switches using the callback, refreshes the server pointer, and continues the saved task even with a stale prop',async()=>{
   const select=vi.fn(async(id:string)=>{data={...data,currentSeasonId:id,selectionRevision:4};return true}),resume=vi.fn(async()=>{});
-  render(<ProfileScreen account="a@example.test" currentSeasonId="a" onExit={()=>{}} onLogout={()=>{}} onNavigate={()=>{}} onSelectSeason={select} onContinueSeason={resume}/>);
+  render(<ProfileScreen userId="one" account="a@example.test" currentSeasonId="a" onExit={()=>{}} onLogout={()=>{}} onNavigate={()=>{}} onSelectSeason={select} onContinueSeason={resume}/>);
   fireEvent.click(await screen.findByRole('button',{name:'切换赛季'}));
   await waitFor(()=>expect(select).toHaveBeenCalledWith('b'));
   const hero=document.querySelector('.profile-current') as HTMLElement;
@@ -40,7 +41,7 @@ describe('server profile actions',()=>{
   fireEvent.click(within(hero).getByRole('button',{name:'继续学习'}));expect(resume).toHaveBeenCalledWith('b','b-saved-task');
  });
  it('swaps showcase positions without dropping an existing collection',async()=>{
-  render(<ProfileScreen account="a@example.test" onExit={()=>{}} onLogout={()=>{}} onNavigate={()=>{}}/>);
+  render(<ProfileScreen userId="one" account="a@example.test" onExit={()=>{}} onLogout={()=>{}} onNavigate={()=>{}}/>);
   fireEvent.change(await screen.findByLabelText('设置精选收藏展位 1'),{target:{value:stock[1].item_id}});
   await waitFor(()=>expect(api.mock.calls.some(call=>call[0]==='/api/inventory/preferences')).toBe(true));
   const request=api.mock.calls.find(call=>call[0]==='/api/inventory/preferences')!;

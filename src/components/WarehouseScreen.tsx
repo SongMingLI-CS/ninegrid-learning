@@ -3,7 +3,7 @@ import { ArrowLeft, ArrowDownWideNarrow, ArrowUpDown, Check, ChevronLeft, Chevro
 import { COLLECTION_CATALOG, CATALOG_RARITY_COUNTS, GENERATED_CATALOG_IMAGE_IDS, type CollectionItem, type CollectionRarity } from '../../shared/catalog';
 import { usePendingTrade } from './usePendingTrade';
 import { TradeRecovery } from './TradeRecovery';
-import { apiFetch } from '../lib/api';
+import { accountRequest } from '../lib/accountRequest';
 import { formatHafverCoins } from '../../shared/economy';
 import './WarehouseScreen.css';
 
@@ -56,7 +56,7 @@ export function WarehouseScreen({ userId, account, onExit, onLogout }: Props) {
     const request = ++latest.current;
     setLoading(true); setError('');
     try {
-      const [invResponse, walletResponse, seasonResponse, profileResponse] = await Promise.all([apiFetch('/api/inventory'), apiFetch('/api/wallet'), apiFetch('/api/seasons'), apiFetch('/api/profile')]);
+      const [invResponse, walletResponse, seasonResponse, profileResponse] = await Promise.all([accountRequest(userId, '/api/inventory'), accountRequest(userId, '/api/wallet'), accountRequest(userId, '/api/seasons'), accountRequest(userId, '/api/profile')]);
       if (![invResponse, walletResponse, seasonResponse, profileResponse].every(response => response.ok)) throw new Error('服务器连接失败。检查网络或重新登录后再试。');
       const inv = await invResponse.json(); const wallet = await walletResponse.json(); const seasonData = await seasonResponse.json(); const profile = await profileResponse.json();
       if (request !== latest.current) return;
@@ -66,7 +66,7 @@ export function WarehouseScreen({ userId, account, onExit, onLogout }: Props) {
       if (request === latest.current) setError('服务器连接失败。检查网络或重新登录后再试。');
     } finally { if (request === latest.current) setLoading(false); }
   }
-  useEffect(() => { void refresh(); return () => { ++latest.current; }; }, []);
+  useEffect(() => { void refresh(); return () => { ++latest.current; }; }, [userId]);
   const trade = usePendingTrade(userId, {
     refresh,
     invalidate() { setConfirmSale(false); setMarked([]); setNotice(''); },
@@ -111,7 +111,7 @@ export function WarehouseScreen({ userId, account, onExit, onLogout }: Props) {
 
   async function savePreferences(next: { itemId: string; locked: boolean; showcased: boolean }[]) {
     setBusy(true); setNotice('');
-    try { const response = await apiFetch('/api/inventory/preferences', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items: next }) }); if (!response.ok) throw new Error('偏好保存失败，请刷新后重试。'); await refresh(); setNotice('仓库标记已保存。'); }
+    try { const response = await accountRequest(userId, '/api/inventory/preferences', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items: next }) }); if (!response.ok) throw new Error('偏好保存失败，请刷新后重试。'); await refresh(); setNotice('仓库标记已保存。'); }
     catch (cause) { setNotice(cause instanceof Error ? cause.message : '保存失败。'); }
     finally { setBusy(false); }
   }

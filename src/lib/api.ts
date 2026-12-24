@@ -20,10 +20,18 @@ export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {})
   const method = (init.method ?? request?.method ?? 'GET').toUpperCase();
   const headers = new Headers(init.headers ?? request?.headers);
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && (accountMode ?? (await detectService(init.signal ?? undefined)).accounts)) {
-    const csrf = await fetch('/api/auth/csrf', { credentials: 'same-origin', signal: init.signal, cache: 'no-store' });
+    const owner = headers.get('x-expected-user-id');
+    const csrf = await fetch('/api/auth/csrf', {
+      credentials: 'same-origin', signal: init.signal, cache: 'no-store',
+      ...(owner === null ? {} : { headers: { 'x-expected-user-id': owner } }),
+    });
+    if (owner !== null && (csrf.status === 409 || csrf.status === 401)) {
+      throw Error('登录状态已变更，请重新登录原账号。本次未提交。');
+    }
     if (!csrf.ok) throw new Error('无法核对会话，请重新登录或稍后重试');
     const payload = await csrf.json() as { token?: unknown };
     if (typeof payload?.token !== 'string' || !payload.token.trim()) throw new Error('会话校验失败，请重试');
+    checkActive(init.signal ?? undefined);
     headers.set('x-csrf-token', payload.token);
   }
   return fetch(input, { ...init, headers, credentials: 'same-origin' });

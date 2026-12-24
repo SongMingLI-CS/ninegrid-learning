@@ -1,7 +1,7 @@
 import { operationId, requestSignal } from './browserSupport';
 import { z } from 'zod';
 import { BOXES, ECONOMY_VERSION } from '../../shared/economy';
-import { apiFetch } from './api';
+import { accountRequest } from './accountRequest';
 
 const id = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
 const owner = z.string().regex(/^[a-zA-Z0-9-]{1,64}$/);
@@ -125,7 +125,7 @@ export async function sendTrade(op: PendingTrade): Promise<TradeResult> {
   if (op.economyVersion !== ECONOMY_VERSION ||
       (op.kind === 'purchase' && op.expectedTotal !== op.quantity * BOXES[op.boxId].price))
     throw new Error('报价已过期，请先核对原交易');
-  const response = await apiFetch(routes[op.kind], {
+  const response = await accountRequest(op.expectedUserId, routes[op.kind], {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(op),
     signal: requestSignal(20000),
   });
@@ -156,7 +156,7 @@ function verifiedOutcome(op: PendingTrade, value: unknown): Outcome {
 
 export async function cancelTrade(op: PendingTrade): Promise<Outcome> {
   requireCurrent(op);
-  const response = await apiFetch('/api/operations/' + op.operationId + '/cancel', {
+  const response = await accountRequest(op.expectedUserId, '/api/operations/' + op.operationId + '/cancel', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: requestSignal(20000),
     body: JSON.stringify({ expectedUserId: op.expectedUserId, kind: op.kind }),
   });
@@ -165,7 +165,7 @@ export async function cancelTrade(op: PendingTrade): Promise<Outcome> {
 }
 
 export async function checkTrade(op: PendingTrade, signal?: AbortSignal): Promise<Outcome | null> {
-  const response = await apiFetch('/api/operations/' + op.operationId + '?kind=' + op.kind, {
+  const response = await accountRequest(op.expectedUserId, '/api/operations/' + op.operationId + '?kind=' + op.kind, {
     cache: 'no-store', signal: requestSignal(12000, signal),
   });
   const body = await response.json();

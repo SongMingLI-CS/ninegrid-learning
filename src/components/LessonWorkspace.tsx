@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type { LessonContent, Task, TaskProgress } from '../../shared/types';
-import { apiFetch } from '../lib/api';
+import { accountRequest } from '../lib/accountRequest';
 
 export interface LessonWorkspaceProps {
   task: Task;
   seasonId?: string;
+  userId?: string;
   progress: TaskProgress;
   content?: LessonContent;
   loading?: boolean;
@@ -23,7 +24,7 @@ export interface LessonWorkspaceProps {
   onDiagnosticFinish?(confidence: 'known' | 'needs-practice', answer: string): void;
 }
 
-export function LessonWorkspace({ task, seasonId, progress, content, loading = false, feedback, onEvidence, onSupplementalEvidence, onObjective, onEvaluate, onSelfCheck, onComplete, onCancel, onHintUsed, busy = false, editable = true, diagnosticMode = false, onDiagnosticFinish }: LessonWorkspaceProps) {
+export function LessonWorkspace({ task, userId, seasonId, progress, content, loading = false, feedback, onEvidence, onSupplementalEvidence, onObjective, onEvaluate, onSelfCheck, onComplete, onCancel, onHintUsed, busy = false, editable = true, diagnosticMode = false, onDiagnosticFinish }: LessonWorkspaceProps) {
   const [hintLevel, setHintLevel] = useState(0);
   const [showChinese, setShowChinese] = useState(false);
   const [diagnosticAnswer, setDiagnosticAnswer] = useState('');
@@ -34,36 +35,37 @@ export function LessonWorkspace({ task, seasonId, progress, content, loading = f
   const imageRequest = useRef<AbortController | null>(null);
   useEffect(() => {
     imageRequest.current?.abort(); setHintLevel(0); setShowChinese(false); setDiagnosticAnswer(progress.evidence); setAttachmentId(''); setImageAnalysis(undefined); setImageError('');
-    if (!seasonId) return;
+    setImageBusy(false);
+    if (!seasonId || !userId) return;
     const controller = new AbortController(); imageRequest.current = controller;
-    void apiFetch(`/api/seasons/${seasonId}/tasks/${task.id}/attachments`, { signal: controller.signal })
+    void accountRequest(userId, `/api/seasons/${seasonId}/tasks/${task.id}/attachments`, { signal: controller.signal })
       .then(async response => { if (!response.ok) throw new Error('附件列表暂不可用'); return response.json(); })
       .then(payload => { if (!controller.signal.aborted && payload.attachments?.[0]) setAttachmentId(payload.attachments[0].id); })
       .catch(error => { if (!controller.signal.aborted) setImageError(error instanceof Error ? error.message : '附件恢复失败'); });
-    return () => controller.abort();
-  }, [task.id, seasonId, diagnosticMode]);
+    return () => imageRequest.current?.abort();
+  }, [task.id, userId, seasonId, diagnosticMode]);
   const uploadImage = async (file?: File) => {
-    if (!file || !seasonId) return;
+    if (!file || !seasonId || !userId) return;
     setImageBusy(true); setImageError(''); setImageAnalysis(undefined);
     const controller = new AbortController(); imageRequest.current?.abort(); imageRequest.current = controller;
     try {
       const form = new FormData(); form.set('image', file);
-      const response = await apiFetch(`/api/seasons/${seasonId}/tasks/${task.id}/attachments`, { method: 'POST', body: form, signal: controller.signal });
+      const response = await accountRequest(userId, `/api/seasons/${seasonId}/tasks/${task.id}/attachments`, { method: 'POST', body: form, signal: controller.signal });
       const payload = await response.json(); if (!response.ok) throw new Error(payload.error ?? '图片上传失败');
       if (!controller.signal.aborted) setAttachmentId(payload.attachment.id);
     } catch (error) { if (!controller.signal.aborted) setImageError(error instanceof Error ? error.message : '图片上传失败；文字答案仍然保留'); }
-    finally { setImageBusy(false); }
+    finally { if (imageRequest.current === controller && !controller.signal.aborted) setImageBusy(false); }
   };
   const analyzeImage = async (question: 'explain' | 'check' | 'relate') => {
-    if (!attachmentId) return;
+    if (!attachmentId || !userId) return;
     setImageBusy(true); setImageError('');
     const controller = new AbortController(); imageRequest.current?.abort(); imageRequest.current = controller;
     try {
-      const response = await apiFetch(`/api/attachments/${attachmentId}/analyze`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question }), signal: controller.signal });
+      const response = await accountRequest(userId, `/api/attachments/${attachmentId}/analyze`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question }), signal: controller.signal });
       const payload = await response.json(); if (!response.ok) throw new Error(payload.error ?? '图片理解暂不可用');
       if (!controller.signal.aborted) setImageAnalysis(payload.analysis);
     } catch (error) { if (!controller.signal.aborted) setImageError(error instanceof Error ? error.message : '图片分析失败；图片和文字答案仍已保留'); }
-    finally { setImageBusy(false); }
+    finally { if (imageRequest.current === controller && !controller.signal.aborted) setImageBusy(false); }
   };
   const locked = progress.status === 'completed' || !editable;
   const canReverify = progress.status === 'completed' && progress.verification === 'self';
@@ -92,7 +94,7 @@ export function LessonWorkspace({ task, seasonId, progress, content, loading = f
       <span className="lesson-kicker">交付与验收</span><h3>{task.acceptance}</h3>
       <label className="evidence-label">原始完成证据<textarea aria-label="学习答案与成果" value={progress.evidence} disabled={locked} onChange={event => onEvidence(event.target.value)} placeholder="先写自己的预测，再贴代码、输出、解释或卡住的位置。"/></label>
       {canReverify && <label className="evidence-label supplemental-evidence">补充证据（可选）<textarea aria-label="补充证据" readOnly={!editable || busy} value={progress.supplementalEvidence ?? ''} onChange={event => onSupplementalEvidence?.(event.target.value)} placeholder="补充新的运行结果、解释或修正后的作品；原始完成记录会保留。"/></label>}
-      {seasonId && <section className="image-evidence">
+      {seasonId && userId && <section className="image-evidence">
         <strong>学习图片与过程检查</strong><p>可上传题目截图、手写过程或运行结果。图片分析用于辅助反馈，不单独证明掌握。</p>
         <label>选择图片<input type="file" accept="image/png,image/jpeg,image/webp" disabled={imageBusy || !editable || busy} onChange={event => void uploadImage(event.target.files?.[0])}/></label>
         {imageBusy && <span role="status">图片处理中…</span>}{imageError && <p role="alert">{imageError}</p>}

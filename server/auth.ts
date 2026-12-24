@@ -37,7 +37,12 @@ export function requireAuthenticated(req: Request, res: Response, next: express.
 export function mountAuthRoutes(app: Express, { pool }: AuthOptions): void {
   const router = express.Router();
   const loginLimiter = rateLimit({ windowMs: 15 * 60_000, limit: 10, standardHeaders: true, legacyHeaders: false, message: { error: 'RATE_LIMITED' } });
-  router.get('/csrf', (req, res) => res.json({ token: generateToken(req) }));
+  router.use((_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
+  router.get('/csrf', (req, res, next) => {
+    // Login and registration intentionally start without an account.
+    if (req.get('x-expected-user-id') === undefined) return next();
+    requireAuthenticated(req, res, next);
+  }, (req, res) => res.json({ token: generateToken(req) }));
   router.use(csrfSynchronisedProtection);
 
   router.post('/register', loginLimiter, async (req, res, next) => {

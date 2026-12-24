@@ -4,7 +4,7 @@ import { COLLECTION_CATALOG } from '../../shared/catalog';
 import { ECONOMY_VERSION, formatHafverCoins } from '../../shared/economy';
 import { usePendingTrade } from './usePendingTrade';
 import { TradeRecovery } from './TradeRecovery';
-import { apiFetch } from '../lib/api';
+import { accountRequest } from '../lib/accountRequest';
 import './EconomyScreens.css';
 
 type BoxProduct={id:'small-safe'|'large-safe';title:string;price:number;description:string;pool:Array<{rarity:string;probability:number;quantity:number}>;expectedRecovery:number};
@@ -24,7 +24,7 @@ export function ShopScreen({userId,account,onExit,onLogout,onNavigate}:{userId:s
    setError('');
    setLoading(true);
    try {
-     const [s,i] = await Promise.all([apiFetch('/api/shop'), apiFetch('/api/inventory')]);
+     const [s,i] = await Promise.all([accountRequest(userId, '/api/shop'), accountRequest(userId, '/api/inventory')]);
      if (!s.ok || !i.ok) throw new Error();
      const shop = await s.json(), inv = await i.json();
      if (request !== latest.current) return;
@@ -40,7 +40,7 @@ export function ShopScreen({userId,account,onExit,onLogout,onNavigate}:{userId:s
      if (request === latest.current) setError('商城连接失败。请检查会话和网络后重试。');
    } finally { if (request === latest.current) setLoading(false); }
  }
- useEffect(() => { void refresh(); return () => { ++latest.current; }; }, []);
+ useEffect(() => { void refresh(); return () => { ++latest.current; }; }, [userId]);
  const trade = usePendingTrade(userId, {
    refresh,
    invalidate() { setConfirming(null); setNotice(''); setOpened([]); },

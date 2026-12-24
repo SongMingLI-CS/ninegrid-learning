@@ -32,6 +32,7 @@ const ShopScreen = lazy(() => import('./components/ShopScreen').then(module => (
 const ChallengesScreen = lazy(() => import('./components/ChallengesScreen').then(module => ({ default: module.ChallengesScreen })));
 const ProfileScreen = lazy(() => import('./components/ProfileScreen').then(module => ({ default: module.ProfileScreen })));
 import { apiFetch, detectService } from './lib/api';
+import { accountRequest } from './lib/accountRequest';
 import { rawGuestBackup, setStorageScope } from './lib/storage';
 import { type ReviewDraft, type ReviewScope, readReviewDraft, replaceReviewDraft } from './lib/reviewDraft';
 import { NUMPY_DEMO_CAMPAIGN } from './lib/numpyDemo';
@@ -93,6 +94,7 @@ function App() {
   const [model, setModel] = useState('deepseek-flash');
   const [connection, setConnection] = useState<Connection>({ configured: false, model: 'deepseek-flash' });
   const [accountUser, setAccountUser] = useState<AccountUser | null>(null);
+  const clientProvider = accountUser ? {} : { ...(apiKey ? { apiKey } : {}), model };
   const [authLoaded, setAuthLoaded] = useState(false);
   const [serviceFailed, setServiceFailed] = useState(false);
   const [serviceAttempt, setServiceAttempt] = useState(0);
@@ -252,7 +254,7 @@ function App() {
     setSyncStatus('saving');
     try {
       const signal = requestSignal(20000, archiveRequest.current?.signal);
-      const response = await apiFetch(`/api/seasons/${archive.id}`, {
+      const response = await accountRequest(archive.userId, `/api/seasons/${archive.id}`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ revision: archive.revision, state: snapshot }), signal,
       });
@@ -334,7 +336,7 @@ function App() {
     try {
       const options = { signal: requestSignal(12000, signal) };
       const [walletResponse, inventoryResponse] = await Promise.all([
-        apiFetch('/api/wallet', options), apiFetch('/api/inventory', options),
+        accountRequest(user, '/api/wallet', options), accountRequest(user, '/api/inventory', options),
       ]);
       if (!walletResponse.ok || !inventoryResponse.ok) throw new Error('账户资产暂不可用');
       const wallet = await walletResponse.json() as { wallets: Array<{ currency: string; balance: number }>; ledger: typeof serverLedger };
@@ -406,7 +408,7 @@ function App() {
     setStorageScope(accountUser.id);
     const restore = async () => {
       try {
-        const response = await apiFetch('/api/seasons', { signal: requestSignal(15000, controller.signal), cache: 'no-store' });
+        const response = await accountRequest(accountUser?.id, '/api/seasons', { signal: requestSignal(15000, controller.signal), cache: 'no-store' });
         if (!response.ok) throw new Error('服务器档案读取失败');
         const payload = await response.json() as { seasons?: Array<{ id: string; revision: number; title: string; state: LearningState; createdAt?:string; updatedAt?:string; lifecycleStatus?:'active'|'paused'|'archived' }>; currentSeasonId?:string|null; selectionRevision?:number };
         if (controller.signal.aborted) return;
@@ -425,7 +427,7 @@ function App() {
           }
           const local = loadStateSafely();
           const initial = local.isNew ? switchCampaign(local.state, NUMPY_DEMO_CAMPAIGN) : local.state;
-          const created = await apiFetch('/api/seasons', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ state: initial, selectionRevision: payload.selectionRevision ?? 0 }), signal: controller.signal });
+          const created = await accountRequest(accountUser?.id, '/api/seasons', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ state: initial, selectionRevision: payload.selectionRevision ?? 0 }), signal: controller.signal });
           if (!created.ok) throw new Error('无法创建服务器学习档案');
           const createdPayload = await created.json() as { season: { id: string; revision: number; title: string; state: LearningState }; selectionRevision:number };
           season = createdPayload.season; payload.selectionRevision = createdPayload.selectionRevision;
@@ -434,8 +436,8 @@ function App() {
         setServerSeasons(payload.seasons?.length ? payload.seasons : [season]);
         setCurrentSeasonId(season.id); seasonSelectionRevisionRef.current=payload.selectionRevision??0; setSeasonSelectionRevision(seasonSelectionRevisionRef.current);
         try {
-          const draftResponse = await apiFetch('/api/generation-drafts', {
-            signal: requestSignal(8000, controller.signal), cache: 'no-store', headers: { 'x-expected-user-id': accountUser.id },
+          const draftResponse = await accountRequest(accountUser?.id, '/api/generation-drafts', {
+            signal: requestSignal(8000, controller.signal), cache: 'no-store',
           });
           if (draftResponse.ok) {
             const draftPayload = await draftResponse.json() as { drafts: SavedGenerationDraft[] };
@@ -541,7 +543,7 @@ function App() {
       reading = true;
       try {
         if (!current() || hasDraft()) return;
-        const response = await apiFetch('/api/seasons/' + origin.id + '?knownRevision=' + revision, {
+        const response = await accountRequest(origin.userId, '/api/seasons/' + origin.id + '?knownRevision=' + revision, {
           cache: 'no-store', signal: requestSignal(12000, controller.signal),
         });
         if (!current()) return;
@@ -682,7 +684,7 @@ function App() {
     setCheckingReview(true);
     const checkReceipt = async () => {
       try {
-        const response = await apiFetch(`/api/seasons/${seasonId}/reviews/receipts/${operationId}`,
+        const response = await accountRequest(userId, `/api/seasons/${seasonId}/reviews/receipts/${operationId}`,
           { signal: requestSignal(10000, controller.signal), cache: 'no-store' });
         if (!current()) return;
         if (response.status === 404) {
@@ -749,13 +751,16 @@ function App() {
     if (!unlocked && state.progress[nextTask.id]?.status !== 'completed') flash({ title: '后续任务预览', body: '查看不改变进度；完成课程前置任务后才可提交结算。', tone: 'warning' });
     const cached = state.content?.[nextTask.id] ?? nextTask.teaching;
     if (!cached && (connection.configured || apiKey) && !busy) {
+      const origin = serverArchive.current;
       setBusy('lesson'); setLessonError(''); const controller = new AbortController(); activeRequest.current = controller;
       try {
-        const response = await apiFetch('/api/lesson', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ campaignContext: { goal: campaign.goal, level: campaign.level, prerequisites: campaign.prerequisites, desiredArtifact: campaign.desiredArtifact, sourceMaterial: campaign.sourceMaterial }, task: nextTask, taskId: nextTask.id, language: campaign.language ?? 'mixed', revision: (state.contentHistory?.[nextTask.id]?.length ?? 0) + 1, ...(apiKey ? { apiKey } : {}), model }), signal: controller.signal });
+        const response = await accountRequest(accountUser?.id, '/api/lesson', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ campaignContext: { goal: campaign.goal, level: campaign.level, prerequisites: campaign.prerequisites, desiredArtifact: campaign.desiredArtifact, sourceMaterial: campaign.sourceMaterial }, task: nextTask, taskId: nextTask.id, language: campaign.language ?? 'mixed', revision: (state.contentHistory?.[nextTask.id]?.length ?? 0) + 1, ...clientProvider }), signal: controller.signal });
         const payload = await response.json(); if (!response.ok) throw new Error(payload.error ?? '课程内容生成失败');
+        checkActive(controller.signal);
+        if (serverArchive.current !== origin || activeRequest.current !== controller) return;
         update(previous => previous.campaign.id === campaign.id ? cacheLesson(previous, nextTask.id, payload.lesson, false) : previous);
       } catch (error) { if(!(error instanceof DOMException&&error.name==='AbortError'))setLessonError(error instanceof Error ? error.message : '内容生成失败，可重试或继续看任务概要。'); }
-      finally { activeRequest.current=null; setBusy(null); }
+      finally { if (activeRequest.current === controller) { activeRequest.current=null; setBusy(null); } }
     }
   };
 
@@ -784,7 +789,7 @@ function App() {
         const confirmation = target
           ? { selectionRevision: selection, expectedUserId: accountUser.id, draftRevision: target.revision, campaignId: pendingCampaign.id }
           : { selectionRevision: selection, state: createSeasonState(pendingCampaign) };
-        const response = await apiFetch(target ? '/api/generation-drafts/' + target.id + '/activate' : '/api/seasons', {
+        const response = await accountRequest(accountUser?.id, target ? '/api/generation-drafts/' + target.id + '/activate' : '/api/seasons', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(confirmation), signal,
         });
         const payload = await response.json();
@@ -821,7 +826,7 @@ function App() {
     try {
       if (serverArchive.current && !serverArchive.current.conflicted && serverArchive.current.lifecycleStatus !== 'paused' && serverArchive.current.lifecycleStatus !== 'archived') await putServerArchive(currentState.current);
       if (serverArchive.current?.conflicted) throw new Error('当前赛季有版本冲突，请先导出草稿或加载服务器版本');
-      const response = await apiFetch(`/api/seasons/${id}`);
+      const response = await accountRequest(accountUser?.id, `/api/seasons/${id}`);
       if (!response.ok) throw new Error('无法读取该学习赛季');
       const season = (await response.json() as { season: { id: string; revision: number; state: LearningState; lifecycleStatus?:'active'|'paused'|'archived' } }).season;
       assertServerSeason(season, id);
@@ -829,7 +834,7 @@ function App() {
       if(sequence!==seasonSwitchSequence.current) return false;
       const select=async()=>{
         if(sequence!==seasonSwitchSequence.current)return;
-        const selected=await apiFetch('/api/seasons/current',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({seasonId:id,revision:seasonSelectionRevisionRef.current})});
+        const selected=await accountRequest(accountUser?.id, '/api/seasons/current',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({seasonId:id,revision:seasonSelectionRevisionRef.current})});
         const payload=await selected.json();
         if(!selected.ok) throw new Error(selected.status===409?'另一设备刚切换了当前赛季，请重新载入后再切换。':payload.error??'当前赛季选择未保存');
         seasonSelectionRevisionRef.current=payload.revision; setSeasonSelectionRevision(payload.revision);
@@ -856,7 +861,7 @@ function App() {
     }
     try {
       const observed = readPendingDraft(accountUser.id, archive.id);
-      const response = await apiFetch(`/api/seasons/${archive.id}`, { cache: 'no-store', signal: requestSignal(15000) });
+      const response = await accountRequest(archive.userId, `/api/seasons/${archive.id}`, { cache: 'no-store', signal: requestSignal(15000) });
       if (!response.ok) throw new Error('读取服务器版本失败');
       const season = (await response.json() as { season: { id: string; revision: number; state: LearningState; lifecycleStatus?: 'active'|'paused'|'archived' } }).season;
       if (serverArchive.current !== archive || currentAccountId.current !== archive.userId) return;
@@ -870,9 +875,9 @@ function App() {
   const importLegacyArchives = async () => {
     if (!legacyImportPending) return;
     try {
-      const response = await apiFetch('/api/legacy-import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ archives: legacyImportPending }) });
+      const response = await accountRequest(accountUser?.id, '/api/legacy-import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ archives: legacyImportPending }) });
       const result = await response.json(); if (!response.ok) throw new Error(result.error ?? '旧档迁移失败');
-      const list = await apiFetch('/api/seasons'); if (!list.ok) throw new Error('迁移结果无法核对');
+      const list = await accountRequest(accountUser?.id, '/api/seasons'); if (!list.ok) throw new Error('迁移结果无法核对');
       const payload = await list.json() as { seasons: Array<{ id: string; revision: number; title: string; state: LearningState }> };
       if (!payload.seasons.length) throw new Error('服务器未返回可核对的赛季');
         setServerSeasons(payload.seasons); const season = payload.seasons[0];
@@ -887,7 +892,7 @@ function App() {
   const startFreshServerSeason = async () => {
     if (!accountUser) return;
     try {
-      const response = await apiFetch('/api/seasons', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ state: createSeasonState(NUMPY_DEMO_CAMPAIGN), selectionRevision: seasonSelectionRevisionRef.current }) });
+      const response = await accountRequest(accountUser?.id, '/api/seasons', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ state: createSeasonState(NUMPY_DEMO_CAMPAIGN), selectionRevision: seasonSelectionRevisionRef.current }) });
       const payload = await response.json(); if (!response.ok) throw new Error(payload.error ?? '创建新赛季失败');
       const season = payload.season as { id: string; revision: number; title: string; state: LearningState };
       seasonSelectionRevisionRef.current = Number(payload.selectionRevision ?? seasonSelectionRevisionRef.current); setSeasonSelectionRevision(seasonSelectionRevisionRef.current); setCurrentSeasonId(season.id);
@@ -928,7 +933,7 @@ function App() {
       const sameInput = (candidate: GoalInput) => sameGenerationInput(candidate, input);
       let draft = generationDraft && sameInput(generationDraft.input) ? structuredClone(generationDraft) : null;
       if (accountUser) {
-        const response = await apiFetch('/api/generation-drafts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ input, rulesVersion: 4, draftId: draft?.id, expectedUserId: accountUser.id }), signal: controller.signal });
+        const response = await accountRequest(accountUser?.id, '/api/generation-drafts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ input, rulesVersion: 4, draftId: draft?.id, expectedUserId: accountUser.id }), signal: controller.signal });
         const payload = await response.json();
         ensureCurrent();
         if (!response.ok) throw new Error(payload.error ?? payload.code ?? '服务器生成草稿无法保存');
@@ -945,7 +950,7 @@ function App() {
       const persistServer = async (body: Record<string, unknown>) => {
         if (!accountUser || !draft?.id) return;
         ensureCurrent();
-        const response = await apiFetch(`/api/generation-drafts/${draft.id}`, {
+        const response = await accountRequest(accountUser?.id, `/api/generation-drafts/${draft.id}`, {
           method: 'PATCH', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
           body: JSON.stringify({ ...body, revision: draft.revision, expectedUserId: accountUser.id }),
         });
@@ -954,8 +959,8 @@ function App() {
         if (!response.ok && response.status === 409 && payload.code === 'DRAFT_REVISION_CONFLICT') {
           revisionConflict = true;
           setGenerationMessage('草稿已在另一设备更新。请重新读取后继续。');
-          const latestResponse = await apiFetch('/api/generation-drafts', {
-            signal: controller.signal, cache: 'no-store', headers: { 'x-expected-user-id': accountUser.id },
+          const latestResponse = await accountRequest(accountUser?.id, '/api/generation-drafts', {
+            signal: controller.signal, cache: 'no-store',
           });
           if (latestResponse.ok) {
             const latestPayload = await latestResponse.json() as { drafts: SavedGenerationDraft[] };
@@ -979,7 +984,7 @@ function App() {
       };
       if (draft) recoverableDraft = draft;
       const headers = { 'Content-Type': 'application/json' };
-      const provider = accountUser ? {} : { ...(apiKey ? { apiKey } : {}), model };
+      const provider = clientProvider;
       if (!draft) throw new Error('生成草稿初始化失败');
       if (draft.finalCampaign && draft.status === 'awaiting-confirmation') {
         setBlueprint({ campaign: draft.finalCampaign, draft: draft.id && draft.revision ? { id: draft.id, revision: draft.revision } : undefined });
@@ -990,8 +995,8 @@ function App() {
         ensureCurrent();
         if (callsMade >= 40) throw new Error('本轮已发出 40 次课程编排请求，请稍后继续未完成批次');
         callsMade++;
-        return apiFetch(path, {
-          method: 'POST', headers: { ...headers, ...(accountUser ? { 'x-expected-user-id': accountUser.id } : {}) },
+        return accountRequest(accountUser?.id, path, {
+          method: 'POST', headers,
           body: JSON.stringify(body), signal: controller.signal,
         });
       }, controller.signal, seconds => setGenerationMessage(`模型请求暂时受限。${seconds} 秒后重试一次，可随时取消。`));
@@ -1051,7 +1056,7 @@ function App() {
       if (recoverableDraft?.id && accountUser && !revisionConflict) {
         const code = aborted ? 'CANCELLED' : (error as Error & { code?: string })?.code ?? 'GENERATION_FAILED';
         const failed = recoverableDraft;
-        void apiFetch(`/api/generation-drafts/${failed.id}`, {
+        void accountRequest(accountUser?.id, `/api/generation-drafts/${failed.id}`, {
           method: 'PATCH', headers: { 'Content-Type': 'application/json' }, signal: requestSignal(8000, scope?.signal),
           body: JSON.stringify({ status: aborted ? 'cancelled' : 'failed', failure: { code, message },
             revision: failed.revision, expectedUserId: accountUser.id }),
@@ -1113,19 +1118,23 @@ function App() {
     if (readOnly) return;
     if (!connection.configured && !apiKey) { setScheduleError('需要 DeepSeek API Key；当前先使用按预算本地编排的节目表。'); return; }
     if (busy) return;
+    const origin = serverArchive.current;
     setBusy('schedule'); setScheduleError(''); const controller = new AbortController(); activeRequest.current = controller;
     try {
       const budgetMinutes = getDailyBudgetMinutes(state, localDate);
       const due = state.reviews.filter(item => Date.parse(item.dueAt) <= Date.now()).slice(0, 12);
       const compactTask = (item: Task) => ({ id: item.id, title: item.title, brief: item.brief.slice(0, 500), minutes: item.minutes, track: item.track ?? 'main', chainId: item.chainId, prerequisites: item.prerequisites?.slice(0, 8), recallQuestion: item.recallQuestion?.slice(0, 400), deliverable: item.acceptance.slice(0, 400) });
       const eligible = readyTasks.slice(0, 12);
-      const response = await apiFetch('/api/schedule', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ context: { campaign: { id: campaign.id, title: campaign.title, goal: campaign.goal, dailyMinutes: campaign.dailyMinutes }, eligibleTasks: eligible.map(compactTask), completedTaskCount: doneMissions, dueReviews: due.map(card => ({ taskId: card.taskId, dueAt: card.dueAt, repetitions: card.repetitions, recallQuestion: allTasks.find(item => item.id === card.taskId)?.recallQuestion?.slice(0, 400) ?? '' })) }, minutes: budgetMinutes, date: localDate, adjustment: state.dailyAdjustments?.[localDate] ?? scheduleAdjustment, ...(apiKey ? { apiKey } : {}), model }), signal: controller.signal });
+      const response = await accountRequest(accountUser?.id, '/api/schedule', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ context: { campaign: { id: campaign.id, title: campaign.title, goal: campaign.goal, dailyMinutes: campaign.dailyMinutes }, eligibleTasks: eligible.map(compactTask), completedTaskCount: doneMissions, dueReviews: due.map(card => ({ taskId: card.taskId, dueAt: card.dueAt, repetitions: card.repetitions, recallQuestion: allTasks.find(item => item.id === card.taskId)?.recallQuestion?.slice(0, 400) ?? '' })) }, minutes: budgetMinutes, date: localDate, adjustment: state.dailyAdjustments?.[localDate] ?? scheduleAdjustment, ...clientProvider }), signal: controller.signal });
       const payload = await response.json(); if (!response.ok) throw new Error(payload.error ?? 'AI 节目表生成失败');
+      checkActive(controller.signal);
+      if (serverArchive.current !== origin || activeRequest.current !== controller ||
+          currentState.current.campaign.id !== campaign.id) return;
       const schedule = payload.schedule;
       if (schedule.totalMinutes > budgetMinutes || schedule.items.some((item: { kind: string }) => item.kind === 'video')) throw new Error('AI 节目表超出预算或包含未经检索核验的视频，请保留本地节目表');
       update(previous => ({ ...previous, schedules: { ...(previous.schedules ?? {}), [localDate]: schedule } }));
     } catch (error) { if (!(error instanceof DOMException && error.name === 'AbortError')) setScheduleError(error instanceof Error ? error.message : 'AI 编排失败；仍可用本地节目表。'); }
-    finally { activeRequest.current = null; setBusy(null); }
+    finally { if (activeRequest.current === controller) { activeRequest.current = null; setBusy(null); } }
   };
 
   const selfEvaluate = () => {
@@ -1147,7 +1156,7 @@ function App() {
     try {
       const run = async (archive?: NonNullable<typeof serverArchive.current>) => {
         if (accountUser && archive) await writeServerArchive(archive, submitted);
-        const response = await apiFetch('/api/evaluate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ task: targetTask, evidence, verificationSource: 'ai', ...(accountUser && archive ? { seasonId: archive.id, taskId: targetId } : {}), ...(apiKey ? { apiKey } : {}), model }), signal: controller.signal });
+        const response = await accountRequest(accountUser?.id, '/api/evaluate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ task: targetTask, evidence, verificationSource: 'ai', ...(accountUser && archive ? { seasonId: archive.id, taskId: targetId } : {}), ...clientProvider }), signal: controller.signal });
         const payload = await response.json();
         if (!response.ok) throw new Error(payload.error || 'AI 校准失败');
         if (accountUser && archive && serverArchive.current === archive && payload.revision) archive.revision = payload.revision;
@@ -1171,12 +1180,17 @@ function App() {
           const compactTask = (item: Task) => ({ id: item.id, title: item.title, brief: item.brief.slice(0, 500), minutes: item.minutes, track: item.track ?? 'main', prerequisites: item.prerequisites?.slice(0, 8), recallQuestion: item.recallQuestion?.slice(0, 400), acceptance: item.acceptance.slice(0, 400) });
           const candidates = readyTasks.filter(item => item.id !== task.id).slice(0, 10);
           const recentAttempts = (currentState.current.attempts?.[task.id] ?? []).slice(-5).map(attempt => ({ verification: attempt.verification, passed: attempt.passed, score: attempt.score, errorType: attempt.errorType, feedback: attempt.feedback.slice(0, 300) }));
-          const response = await apiFetch('/api/adapt', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ context: { campaign: { id: campaign.id, title: campaign.title, goal: campaign.goal, dailyMinutes: campaign.dailyMinutes }, currentTask: compactTask(task), availableTasks: [task, ...candidates].map(compactTask) }, currentTaskId: task.id, evidence: evidence.slice(-4000), history: recentAttempts, remainingMinutes: Math.max(1, campaign.dailyMinutes - dailyPlan.totalMinutes), ...(apiKey ? { apiKey } : {}), model }), signal: controller.signal });
-          const payload = await response.json(); if (response.ok && payload.recommendation) setAdaptation(payload.recommendation);
+          const response = await accountRequest(accountUser?.id, '/api/adapt', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ context: { campaign: { id: campaign.id, title: campaign.title, goal: campaign.goal, dailyMinutes: campaign.dailyMinutes }, currentTask: compactTask(task), availableTasks: [task, ...candidates].map(compactTask) }, currentTaskId: task.id, evidence: evidence.slice(-4000), history: recentAttempts, remainingMinutes: Math.max(1, campaign.dailyMinutes - dailyPlan.totalMinutes), ...clientProvider }), signal: controller.signal });
+          const payload = await response.json();
+          checkActive(controller.signal);
+          if (serverArchive.current === archiveAtStart && activeRequest.current === controller &&
+              currentState.current.campaign.id === submitted.campaign.id && response.ok && payload.recommendation) {
+            setAdaptation(payload.recommendation);
+          }
         } catch { /* Keep the evaluation feedback usable if adaptation is temporarily unavailable. */ }
       }
     } catch (error) { if (!(error instanceof DOMException && error.name === 'AbortError')) flash({ title: error instanceof Error ? error.message : 'AI 校准失败', body: '检查 API Key 与网络连接后重试。', tone: 'warning' }); }
-    finally { activeRequest.current = null; setBusy(null); }
+    finally { if (activeRequest.current === controller) { activeRequest.current = null; setBusy(null); } }
   };
 
   // Only the canonical result is acknowledged. Later edits still need a separate save.
@@ -1216,7 +1230,7 @@ function App() {
           await writeServerArchive(archive, submitted);
           if (serverArchive.current !== archive) throw new DOMException('赛季已切换', 'AbortError');
           const baseline = archive.confirmed;
-          const response = await apiFetch(`/api/seasons/${archive.id}/settle`, {
+          const response = await accountRequest(archive.userId, `/api/seasons/${archive.id}/settle`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ revision: archive.revision, taskId: targetId, verification }),
             signal: requestSignal(20000),
@@ -1315,7 +1329,7 @@ function App() {
           // Flush edits made before the review. Otherwise a review response could silently replace them.
           if (submitted !== archive.confirmed && submitted === currentState.current) await writeServerArchive(archive, submitted);
           const baseline = archive.confirmed;
-          const response = await apiFetch(`/api/seasons/${archive.id}/reviews/settle`, {
+          const response = await accountRequest(archive.userId, `/api/seasons/${archive.id}/reviews/settle`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ ...record.intent, revision: archive.revision, operationId }),
             signal: requestSignal(20000),
@@ -1443,7 +1457,7 @@ function App() {
     }
     serverHydrated.current = false; serverArchive.current = null; activeRequest.current?.abort();
     if (!payload.currentSeasonId) return;
-    const response = await apiFetch(`/api/seasons/${payload.currentSeasonId}`);
+    const response = await accountRequest(userId, `/api/seasons/${payload.currentSeasonId}`);
     if (!response.ok) throw new Error('已归档，但备用赛季读取失败，请刷新重试');
     const {season} = await response.json();
     if (currentAccountId.current !== userId || sequence !== seasonSwitchSequence.current) return;
@@ -1464,7 +1478,7 @@ function App() {
       {tab==='inventory' ? <WarehouseScreen key={accountUser.id} userId={accountUser.id} account={accountUser.email} onExit={exitStandalone} onLogout={()=>void logout()}/> :
        tab==='shop' ? <ShopScreen key={accountUser.id} userId={accountUser.id} account={accountUser.email} onExit={exitStandalone} onLogout={()=>void logout()} onNavigate={navigateRoute}/> :
        tab==='challenges' ? <ChallengesScreen key={accountUser.id} userId={accountUser.id} account={accountUser.email} onExit={exitStandalone} onLogout={()=>void logout()} onNavigate={navigateRoute}/> :
-       <ProfileScreen key={accountUser.id} account={accountUser.email} currentSeasonId={currentSeasonId} onExit={exitStandalone} onLogout={()=>void logout()} onNavigate={navigateRoute} onCreateSeason={()=>{navigateRoute('/');setGoalOpen(true);}} onSelectSeason={switchServerSeason} onContinueSeason={continueProfileSeason} onFlushSeason={flushProfileSeason} onLifecycleChanged={applyLifecycle}/>}</Suspense>;
+       <ProfileScreen key={accountUser.id} userId={accountUser.id} account={accountUser.email} currentSeasonId={currentSeasonId} onExit={exitStandalone} onLogout={()=>void logout()} onNavigate={navigateRoute} onCreateSeason={()=>{navigateRoute('/');setGoalOpen(true);}} onSelectSeason={switchServerSeason} onContinueSeason={continueProfileSeason} onFlushSeason={flushProfileSeason} onLifecycleChanged={applyLifecycle}/>}</Suspense>;
   }
 
   const goalDialog = goalOpen && <GoalModal goal={goal} level={level} days={days} minutes={dailyMinutes} reward={reward} connection={connection} model={model} busy={busy === 'generate'} apiKey={apiKey} sourceMaterial={sourceMaterial} language={languagePreference} inferred={extractedPreferences} preview={blueprint?.campaign ?? null} activating={activating} generationMessage={generationMessage} onGoal={handleGoalText} onLevel={setLevel} onDays={setDays} onMinutes={setDailyMinutes} onReward={setReward} onSourceMaterial={setSourceMaterial} onLanguage={setLanguagePreference} onModel={setModel} onApiKey={setApiKey} onLoadNumpy={loadNumpyBlueprint} onAccept={activateBlueprint} onCancelGeneration={() => activeRequest.current?.abort()} onFile={async event=>{const file=event.target.files?.[0];if(!file)return;try{if(file.size>2000000)throw new Error('文本材料不能超过 2 MB');const text=await file.text();setSourceMaterial(text);flash({title:'材料已读取',body:`已完整读取 ${file.name}，共 ${text.length} 字符。${text.length>20000?'超出 20000 字符生成上限，请在文本框中手动截取并注明范围。':'内容可作为课程资料依据。'}`,tone:text.length>20000?'warning':'success'});}catch(error){flash({title:'材料读取失败',body:error instanceof Error?error.message:'请粘贴纯文本材料。',tone:'warning'});}finally{event.target.value='';}}} onClose={() => { if(busy==='generate')activeRequest.current?.abort(); setGoalOpen(false); setApiKey(''); }} onGenerate={runGeneration}/>;
@@ -1595,7 +1609,7 @@ function App() {
 
         {tab === 'today' ? <TodaySchedule readOnly={readOnly} schedule={dailyPlan} tasks={allTasks} progress={state.progress} reviews={state.reviews} recommendedTask={nextMission} noRecommendation={diagnosedAsKnown && !nextMission ? '诊断已记录为已掌握；当前仍是阶段前置，完成并结算后才能解锁后续任务。' : undefined} budgetMinutes={getDailyBudgetMinutes(state, localDate)} onVideoWatched={index => update(previous => markVideoWatched(previous, localDate, index))} onStart={(t, kind) => { if (kind === 'review') { const target = dueReview.find(card => card.taskId === t.id); if (!target || reviewSending || checkingReview) return; if (!pendingReview && !reviewAnswer && selectedReview?.taskId !== t.id) resetReview(target); else if (reviewAnswer && activeReview?.taskId !== t.id) setReviewWarning('已保留上次回答。请先完成或放弃该回答，再切换题目。'); setTab('reviews'); } else { setDiagnosticMode(false); void beginTask(t); } }} onGenerate={() => void requestAiSchedule()} onAdjust={adjustToday} busy={busy === 'schedule'} error={scheduleError}/>
         : tab === 'workspace' && task ? <>
-          <LessonWorkspace task={task} seasonId={accountUser ? serverArchive.current?.id : undefined} progress={taskProgress ?? { completedObjectives: [], evidence: '', status: 'idle' }} content={state.content?.[task.id] ?? task.teaching} loading={busy === 'lesson'} busy={busy === 'evaluate'||busy==='lesson'||busy==='settle'||readOnly} editable={!readOnly && (isTaskUnlocked(campaign, state.progress, task.id) || taskProgress?.status === 'completed')} feedback={lessonError || taskProgress?.evaluation?.feedback} onObjective={objectiveId => update(previous => updateObjective(previous, task.id, objectiveId))} onEvidence={value => update(previous => setEvidence(previous, task.id, value))} onSupplementalEvidence={value => update(previous => setSupplementalEvidence(previous, task.id, value))} onEvaluate={() => void evaluateWithAI()} onSelfCheck={selfEvaluate} onComplete={() => void settleTask()} onCancel={()=>activeRequest.current?.abort()} onHintUsed={level => setHintLevels(previous => ({ ...previous, [task.id]: level }))} diagnosticMode={diagnosticMode} onDiagnosticFinish={(confidence, answer) => {
+          <LessonWorkspace userId={accountUser?.id} task={task} seasonId={accountUser ? serverArchive.current?.id : undefined} progress={taskProgress ?? { completedObjectives: [], evidence: '', status: 'idle' }} content={state.content?.[task.id] ?? task.teaching} loading={busy === 'lesson'} busy={busy === 'evaluate'||busy==='lesson'||busy==='settle'||readOnly} editable={!readOnly && (isTaskUnlocked(campaign, state.progress, task.id) || taskProgress?.status === 'completed')} feedback={lessonError || taskProgress?.evaluation?.feedback} onObjective={objectiveId => update(previous => updateObjective(previous, task.id, objectiveId))} onEvidence={value => update(previous => setEvidence(previous, task.id, value))} onSupplementalEvidence={value => update(previous => setSupplementalEvidence(previous, task.id, value))} onEvaluate={() => void evaluateWithAI()} onSelfCheck={selfEvaluate} onComplete={() => void settleTask()} onCancel={()=>activeRequest.current?.abort()} onHintUsed={level => setHintLevels(previous => ({ ...previous, [task.id]: level }))} diagnosticMode={diagnosticMode} onDiagnosticFinish={(confidence, answer) => {
                 if (readOnly || settlementInFlight.current) return;
                 try {
                   const previous = currentState.current;
@@ -1617,7 +1631,7 @@ function App() {
                   flash({ title: '回答已记录在本页 · 进入补练', body: '完成讲解、示例和独立挑战后再提交通关。', tone: 'warning' });
                 } catch (error) { flash({ title: '诊断未能保存', body: error instanceof Error ? error.message : '请检查诊断内容后重试。', tone: 'warning' }); }
               }}/>
-          <YouTubeResources task={task} budgetMinutes={getDailyBudgetMinutes(state, localDate)} schedule={dailyPlan} language={campaign.language ?? 'mixed'} onScheduleVideo={accountUser && !readOnly ? scheduleVideo : undefined}/>
+          <YouTubeResources userId={accountUser?.id} task={task} budgetMinutes={getDailyBudgetMinutes(state, localDate)} schedule={dailyPlan} language={campaign.language ?? 'mixed'} onScheduleVideo={accountUser && !readOnly ? scheduleVideo : undefined}/>
           <div className="lesson-workspace-secondary"><button className="secondary-button" onClick={() => setTab('missions')}>返回课程总览</button>{lessonError&&<button className="secondary-button" onClick={()=>void beginTask(task)}>重试生成本课讲解</button>}{adaptation&&<div className="adaptation-card"><strong>根据这次结果，建议：{adaptation.recommendation}</strong><p>{adaptation.reason}</p><button className="secondary-button" onClick={()=>{const next=allTasks.find(item=>item.id===adaptation.nextTaskId);if(next)void beginTask(next);}}>打开建议任务 · {adaptation.minutes} 分钟</button></div>}<div className="lesson-resources">{task.resources.map(source => <a key={source.url} href={source.url} target="_blank" rel="noreferrer">{source.title}<SquareArrowOutUpRight size={13}/></a>)}</div>{taskProgress?.status==='completed'&&nextMission&&nextMission.id!==task.id&&<button className="modal-submit" onClick={()=>void beginTask(nextMission)}>继续下一主线任务 · {nextMission.title}<ArrowRight size={15}/></button>}</div></>
         : tab === 'missions' && task && currentStage ? <div className="operations-layout">
           <aside className="mission-rail">
@@ -1732,7 +1746,7 @@ function App() {
             <div className="streak-panel"><Flame size={16}/><span>今天的行动记录</span><strong>{startedAt ? '进行中' : stats.completed > 0 ? '档案已保存' : '尚未开始'}<small>{startedAt ? timeLabel + ' · 该休息时就休息' : '节奏由你掌握，不靠熬时长'}</small></strong></div>
             <button className="backup-link" onClick={() => { const blob = new Blob([exportState(state)], { type: 'application/json' }); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = 'ninegrid-learning-backup.json'; link.click(); URL.revokeObjectURL(url); flash({ title: '档案已导出', body: '备份文件不含 API Key。', tone: 'success' }); }}><ArrowDown size={13}/>导出赛季情报档案</button>
           </aside>
-        </div> : tab === 'archive' ? <ArchiveScreen state={state} allTasks={allTasks} onRestore={importBackup}/> : tab === 'reviews' ? <ReviewScreen state={state} cards={cards} card={activeReview} busy={reviewSending || checkingReview || readOnly} frozen={!!pendingReview} notice={syncStatus === 'conflict' ? '档案版本有变化，请先核对服务器版本。' : readOnly ? '此赛季只读，请在个人主页恢复赛季后再复习。' : checkingReview ? '正在核对上次复习…' : reviewWarning} storageMessage={reviewStorageMessage} onReset={abandonChangedReview} onRating={rating => editReview({ rating })} rating={reviewRating} answer={reviewAnswer} onAnswer={answer => editReview({ answer })} revealed={reviewRevealed} onReveal={() => editReview({ revealed: true })} onHintUsed={() => editReview({ hintUsed: true })} hintUsed={reviewHintUsed} onComplete={completeReview}/> : tab === 'inventory' && accountUser ? <InventoryScreen key={accountUser.id} seasons={serverSeasons}/> : task ? <LessonWorkspace task={task} seasonId={accountUser ? serverArchive.current?.id : undefined} progress={taskProgress ?? { completedObjectives: [], evidence: '', status: 'idle' }} content={state.content?.[task.id] ?? task.teaching} onEvidence={value => update(previous => setEvidence(previous, task.id, value))} onEvaluate={() => void evaluateWithAI()} onSelfCheck={selfEvaluate} onComplete={() => void settleTask()}/> : null}
+        </div> : tab === 'archive' ? <ArchiveScreen state={state} allTasks={allTasks} onRestore={importBackup}/> : tab === 'reviews' ? <ReviewScreen state={state} cards={cards} card={activeReview} busy={reviewSending || checkingReview || readOnly} frozen={!!pendingReview} notice={syncStatus === 'conflict' ? '档案版本有变化，请先核对服务器版本。' : readOnly ? '此赛季只读，请在个人主页恢复赛季后再复习。' : checkingReview ? '正在核对上次复习…' : reviewWarning} storageMessage={reviewStorageMessage} onReset={abandonChangedReview} onRating={rating => editReview({ rating })} rating={reviewRating} answer={reviewAnswer} onAnswer={answer => editReview({ answer })} revealed={reviewRevealed} onReveal={() => editReview({ revealed: true })} onHintUsed={() => editReview({ hintUsed: true })} hintUsed={reviewHintUsed} onComplete={completeReview}/> : tab === 'inventory' && accountUser ? <InventoryScreen key={accountUser.id} userId={accountUser.id} seasons={serverSeasons}/> : task ? <LessonWorkspace userId={accountUser?.id} task={task} seasonId={accountUser ? serverArchive.current?.id : undefined} progress={taskProgress ?? { completedObjectives: [], evidence: '', status: 'idle' }} content={state.content?.[task.id] ?? task.teaching} onEvidence={value => update(previous => setEvidence(previous, task.id, value))} onEvaluate={() => void evaluateWithAI()} onSelfCheck={selfEvaluate} onComplete={() => void settleTask()}/> : null}
 
         <footer className="global-footer"><span>九格行动 <i>·</i> 每一格，都由真正掌握解锁。</span><span>本次学习 {timeLabel}</span><span>休息也是行动计划的一部分。</span></footer>
       </div>

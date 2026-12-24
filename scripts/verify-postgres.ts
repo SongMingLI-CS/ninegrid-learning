@@ -442,7 +442,24 @@ try {
   await expiring.get('/api/wallet').expect(401);
   assert.equal((await a.get('/api/auth/me').expect(200)).body.user.id, userA.id);
   results.push('Expired and logged-out sessions cannot access archives; re-login rotates CSRF and logout clears the configured cookie without affecting another account');
-  await b.get('/api/ai/usage').set('x-expected-user-id', userA.id).expect(409);
+  await b.get('/api/auth/csrf').set('x-expected-user-id', userA.id).expect(409);
+  const scopedToken = await b.get('/api/auth/csrf').set('x-expected-user-id', userB.id).expect(200);
+  assert.equal(scopedToken.headers['cache-control'], 'no-store');
+  const otherProfileBefore = await b.get('/api/profile').set('x-expected-user-id', userB.id).expect(200);
+  assert.equal(otherProfileBefore.headers['cache-control'], 'no-store');
+  for (const path of ['/api/profile', '/api/wallet', '/api/seasons', '/api/inventory', '/api/ai/usage', '/api/shop']) {
+    await b.get(path).set('x-expected-user-id', userA.id).expect(409);
+  }
+  // A session can change after CSRF preflight. Guard each write again even
+  // when the token belongs to the active (other) account.
+  for (const path of ['/api/profile', '/api/inventory/preferences', '/api/seasons', '/api/legacy-import',
+    '/api/generation-drafts', '/api/evaluate', '/api/lesson', '/api/schedule', '/api/adapt', '/api/resources/youtube']) {
+    const blocked = await b.post(path).set('x-csrf-token', scopedToken.body.token)
+      .set('x-expected-user-id', userA.id).send({ nickname: 'stale', avatarUrl: '', bio: '', isPublic: false }).expect(409);
+    assert.equal(blocked.body.code, 'ACCOUNT_CHANGED');
+  }
+  assert.deepEqual((await b.get('/api/profile').expect(200)).body.profile, otherProfileBefore.body.profile);
+  results.push('Stale tabs cannot fetch private records, obtain a scoped CSRF token or mutate the next session after preflight');
   const usage = await a.get('/api/ai/usage').set('x-expected-user-id', userA.id).expect(200);
   assert.equal(usage.headers['cache-control'], 'no-store');
   assert.equal(usage.body.period, 'UTC');

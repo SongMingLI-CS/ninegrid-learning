@@ -157,6 +157,7 @@ export function createApp(options: Options = {}) {
 
   if (options.auth) {
     const PgSession = connectPgSimple(session);
+    app.use('/api', (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
     app.use(session({
       name: 'ninegrid.sid', secret: options.auth.sessionSecret, resave: false, saveUninitialized: false,
       store: new PgSession({ pool: options.auth.pool, tableName: 'user_sessions', createTableIfMissing: false }),

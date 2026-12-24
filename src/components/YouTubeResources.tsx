@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { ExternalLink, PlayCircle, Video } from 'lucide-react';
 import type { DailySchedule, Task } from '../../shared/types';
 import type { VerifiedVideo, YouTubeSearchResult } from '../../server/youtube';
-import { apiFetch } from '../lib/api';
+import { accountRequest } from '../lib/accountRequest';
 import { getVideoScheduleOptions, isSafeYouTubeUrl } from '../lib/videoSchedule';
 
 function formatDuration(seconds: number): string {
@@ -13,7 +13,7 @@ function formatDuration(seconds: number): string {
 
 // With schedule, budgetMinutes is the effective DAILY budget, including persisted adjustments.
 // Without schedule it retains the legacy meaning of available minutes.
-export function YouTubeResources({ task, budgetMinutes, schedule, language = 'mixed', onScheduleVideo }: { task: Task; budgetMinutes: number; schedule?: DailySchedule; language?: 'en' | 'zh' | 'mixed'; onScheduleVideo?: (video: VerifiedVideo, replace: boolean) => void }) {
+export function YouTubeResources({ userId, task, budgetMinutes, schedule, language = 'mixed', onScheduleVideo }: { userId?: string; task: Task; budgetMinutes: number; schedule?: DailySchedule; language?: 'en' | 'zh' | 'mixed'; onScheduleVideo?: (video: VerifiedVideo, replace: boolean) => void }) {
   const [result, setResult] = useState<YouTubeSearchResult>();
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const usedMinutes = schedule?.items.reduce((sum, item) => sum + item.minutes, 0) ?? 0;
@@ -22,12 +22,12 @@ export function YouTubeResources({ task, budgetMinutes, schedule, language = 'mi
   useEffect(() => {
     const controller = new AbortController();
     setStatus('loading'); setResult(undefined);
-    void apiFetch('/api/resources/youtube', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ task, budgetMinutes: searchBudgetMinutes, language }), signal: controller.signal })
+    void accountRequest(userId, '/api/resources/youtube', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ task, budgetMinutes: searchBudgetMinutes, language }), signal: controller.signal })
       .then(async response => { if (!response.ok) throw new Error('资源检索暂不可用'); return response.json() as Promise<YouTubeSearchResult>; })
       .then(value => { if (!controller.signal.aborted) { setResult(value); setStatus('ready'); } })
       .catch(error => { if (!controller.signal.aborted && !(error instanceof DOMException && error.name === 'AbortError')) setStatus('error'); });
     return () => controller.abort();
-  }, [task.id, task.title, task.brief, task.acceptance, searchBudgetMinutes, language]);
+  }, [userId, task.id, task.title, task.brief, task.acceptance, searchBudgetMinutes, language]);
 
   const fallbackQuery = `${task.title} ${language === 'zh' ? '中文' : language === 'en' ? 'beginner tutorial' : 'tutorial'}`;
   const fallbackUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(fallbackQuery)}`;

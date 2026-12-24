@@ -41,7 +41,7 @@ describe('InventoryScreen', () => {
   afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
   it('loads authenticated balances, quantities, rarity and named season sources', async () => {
-    render(<InventoryScreen seasons={seasons} />);
+    render(<InventoryScreen userId="one" seasons={seasons} />);
     expect(screen.getByRole('status').textContent).toContain('加载');
     const balances = await screen.findByRole('region', { name: '账户余额' });
     expect(balances.textContent).toContain('120');
@@ -55,7 +55,7 @@ describe('InventoryScreen', () => {
   });
 
   it('filters multi-source items and history by season without changing account totals', async () => {
-    render(<InventoryScreen seasons={seasons} />);
+    render(<InventoryScreen userId="one" seasons={seasons} />);
     await screen.findByRole('button', { name: '查看方向罗盘详情' });
     fireEvent.change(screen.getByRole('combobox', { name: '来源赛季' }), { target: { value: 's1' } });
     expect(screen.getByRole('button', { name: '查看方向罗盘详情' }).textContent).toContain('持有 3');
@@ -72,7 +72,7 @@ describe('InventoryScreen', () => {
   });
 
   it('opens accessible details with all acquisition dates and provenance, and closes with Escape', async () => {
-    render(<InventoryScreen seasons={seasons} />);
+    render(<InventoryScreen userId="one" seasons={seasons} />);
     const card = await screen.findByRole('button', { name: '查看方向罗盘详情' });
     fireEvent.click(card);
     const details = screen.getByRole('region', { name: '方向罗盘详情' });
@@ -88,7 +88,7 @@ describe('InventoryScreen', () => {
   });
 
   it('shows newest rewards first, signed amounts, item quantities and timestamps', async () => {
-    render(<InventoryScreen seasons={seasons} />);
+    render(<InventoryScreen userId="one" seasons={seasons} />);
     const history = await screen.findByRole('region', { name: '奖励记录' });
     const rows = within(history).getAllByRole('listitem');
     expect(rows[0].textContent).toContain('复习');
@@ -100,7 +100,7 @@ describe('InventoryScreen', () => {
   });
 
   it('works without season props and derives filter choices from API provenance', async () => {
-    render(<InventoryScreen />);
+    render(<InventoryScreen userId="one" />);
     await screen.findByRole('button', { name: '查看方向罗盘详情' });
     expect(screen.getByRole('option', { name: '赛季 s1' })).toBeTruthy();
     fireEvent.change(screen.getByRole('combobox', { name: '来源赛季' }), { target: { value: 's1' } });
@@ -109,7 +109,7 @@ describe('InventoryScreen', () => {
 
   it('shows empty inventory, wallet and history states', async () => {
     serve({ items: [] }, { wallets: [], ledger: [] });
-    render(<InventoryScreen />);
+    render(<InventoryScreen userId="one" />);
     expect(await screen.findByText('还没有收藏。完成学习任务后，在这里查看获得的物品。')).toBeTruthy();
     expect(screen.getByText('暂无余额记录。')).toBeTruthy();
     expect(screen.getByText('暂无奖励记录。')).toBeTruthy();
@@ -117,7 +117,7 @@ describe('InventoryScreen', () => {
 
   it.each(['/api/wallet', '/api/inventory'])('offers retry after %s fails and then displays fresh data', async failedPath => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input) === failedPath ? respond({ error: 'failure' }, 503) : respond(String(input) === '/api/wallet' ? wallet : inventory)));
-    render(<InventoryScreen />);
+    render(<InventoryScreen userId="one" />);
     expect((await screen.findByRole('alert')).textContent).toContain('503');
     expect(screen.queryByRole('button', { name: '查看方向罗盘详情' })).toBeNull();
     serve();
@@ -128,7 +128,7 @@ describe('InventoryScreen', () => {
 
   it('offers retry for a network error or invalid response', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('offline'); }));
-    render(<InventoryScreen />);
+    render(<InventoryScreen userId="one" />);
     await screen.findByRole('alert');
     vi.stubGlobal('fetch', vi.fn(async () => respond({})));
     fireEvent.click(screen.getByRole('button', { name: '重试' }));
@@ -138,10 +138,10 @@ describe('InventoryScreen', () => {
   it('aborts old account requests and ignores late responses after a keyed account switch', async () => {
     const pending: { signal: AbortSignal; resolve: (response: Response) => void; path: string }[] = [];
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init: RequestInit) => new Promise<Response>(resolve => pending.push({ signal: init.signal as AbortSignal, resolve, path: String(input) }))));
-    const view = render(<InventoryScreen key="old-account" />);
+    const view = render(<InventoryScreen userId="one" key="old-account" />);
     expect(pending).toHaveLength(2);
     serve({ items: [] }, { wallets: [{ currency: 'learning-coin', balance: 7 }], ledger: [] });
-    view.rerender(<InventoryScreen key="new-account" />);
+    view.rerender(<InventoryScreen userId="two" key="new-account" />);
     expect(pending.every(request => request.signal.aborted)).toBe(true);
     await screen.findByText('还没有收藏。完成学习任务后，在这里查看获得的物品。');
     await act(async () => { pending.forEach(request => request.resolve(respond(request.path === '/api/wallet' ? wallet : inventory))); });
