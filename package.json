@@ -9,6 +9,7 @@
     "start": "tsx server/index.ts",
     "db:migrate": "tsx server/migrate.ts",
     "test": "vitest run",
+    "typecheck:postgres": "tsc --project tsconfig.postgres.json",
     "test:postgres": "tsx scripts/verify-postgres.ts",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit"

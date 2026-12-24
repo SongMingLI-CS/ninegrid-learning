@@ -1,0 +1,58 @@
+name: NineGrid checks
+
+on:
+  push:
+    branches: [main, codex/reliability-cross-device]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --registry=https://registry.npmjs.org/ --replace-registry-host=always --no-audit --no-fund
+      - name: Test in Asia/Shanghai
+        env:
+          TZ: Asia/Shanghai
+        run: npm test -- --maxWorkers=3 --minWorkers=1
+      - name: Test in UTC
+        env:
+          TZ: UTC
+        run: npm test -- --maxWorkers=3 --minWorkers=1
+      - name: Build and typecheck the PostgreSQL harness
+        run: |
+          npm run build
+          npm run typecheck:postgres
+      - name: Validate Compose without real credentials
+        env:
+          POSTGRES_PASSWORD: fixture-only
+          SESSION_SECRET: synthetic-compose-session-for-ci-only
+          APP_ORIGIN: https://fixture.invalid
+          AI_DAILY_CALL_LIMIT: '0'
+          AI_GLOBAL_DAILY_CALL_LIMIT: '900'
+          AI_MAX_IN_FLIGHT: '3'
+        run: docker compose config --quiet
+      - name: Check for PostgreSQL 16 and matching client tools
+        run: |
+          if ! test -x /usr/lib/postgresql/16/bin/postgres || ! test -x /usr/lib/postgresql/16/bin/pg_dump; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-16 postgresql-client-16
+          fi
+      - name: Exercise the disposable cluster and private attachment restore
+        env:
+          PG_BIN_DIR: /usr/lib/postgresql/16/bin
+          PG_TOOLS_DIR: /usr/lib/postgresql/16/bin
+          TZ: UTC
+        run: npm run test:postgres -- --archives
