@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowRight, BookOpen, Eye, EyeOff, LoaderCircle, LockKeyhole, Mail, ShieldCheck, Target } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { isStorageOwner } from '../lib/storage';
@@ -27,7 +27,8 @@ export function AccountGate({ onAuthenticated }: { onAuthenticated(user: Account
   } | null>(null);
   const form = useRef<HTMLFormElement>(null);
   const submittedFrom = useRef<Element | null>(null);
-  useEffect(() => {
+  // The alert and its correction target should be ready in the same frame.
+  useLayoutEffect(() => {
     const root = form.current;
     if (!error || busy || !root) return;
     // Disabling the form can move focus to the body. Respect a deliberate move elsewhere.
