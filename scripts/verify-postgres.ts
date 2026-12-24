@@ -27,9 +27,14 @@ const root = await mkdtemp(join(tmpdir(), 'ninegrid-real-postgres-'));
 const password = randomBytes(24).toString('hex');
 const require = createRequire(import.meta.url);
 const platform = process.platform === 'win32' ? 'windows' : process.platform;
-const native = resolve(dirname(require.resolve(`@embedded-postgres/${platform}-${process.arch}`)), '..', 'native');
-await cp(native, join(root, 'runtime'), { recursive: true, dereference: true });
-if (process.platform === 'darwin') {
+// An optional binary directory selects the target PostgreSQL release without
+// copying an existing installation or touching its data directory.
+const runtimeBin = process.env.PG_BIN_DIR?.trim();
+if (!runtimeBin) {
+  const native = resolve(dirname(require.resolve(`@embedded-postgres/${platform}-${process.arch}`)), '..', 'native');
+  await cp(native, join(root, 'runtime'), { recursive: true, dereference: true });
+}
+if (!runtimeBin && process.platform === 'darwin') {
   const libraryDir = join(root, 'runtime', 'lib');
   for (const component of ['icudata', 'icui18n', 'icuuc', 'zstd', 'lz4', 'z']) {
     const entries = await readdir(libraryDir);
@@ -43,15 +48,29 @@ if (process.platform === 'darwin') {
     }
   }
 }
-const bin = join(root, 'runtime', 'bin');
+const bin = runtimeBin ? resolve(runtimeBin) : join(root, 'runtime', 'bin');
 const extension = process.platform === 'win32' ? '.exe' : '';
 const execute = promisify(execFile);
+async function majorVersion(directory: string, tool: string) {
+  const { stdout } = await execute(join(directory, tool + extension), ['--version']);
+  const major = stdout.match(/PostgreSQL\)\s+(\d+)/)?.[1];
+  if (!major) throw new Error('Cannot determine PostgreSQL version for ' + tool);
+  return major;
+}
+
+const major = await majorVersion(bin, 'postgres');
 const pgToolsDir = await (async () => {
-  const candidates = [process.env.PG_TOOLS_DIR, ...(process.platform === 'win32' ? ['C:\\Program Files\\PostgreSQL\\18\\bin'] : ['/usr/bin', '/usr/local/bin'])].filter((value): value is string => Boolean(value));
-  for (const candidate of candidates) {
-    try { await execute(join(candidate, `pg_dump${extension}`), ['--version']); return candidate; } catch { /* try next installed PostgreSQL client directory */ }
+  const defaults = process.platform === 'win32'
+    ? [join(process.env.ProgramFiles ?? 'C:/Program Files', 'PostgreSQL', major, 'bin')]
+    : ['/usr/lib/postgresql/' + major + '/bin', '/usr/bin', '/usr/local/bin'];
+  const explicit = process.env.PG_TOOLS_DIR?.trim();
+  for (const candidate of explicit ? [resolve(explicit)] : [bin, ...defaults]) {
+    try {
+      if (await majorVersion(candidate, 'pg_dump') === major &&
+          await majorVersion(candidate, 'pg_restore') === major) return candidate;
+    } catch { /* Try the next installed client directory. */ }
   }
-  throw new Error('PostgreSQL backup/restore clients are required; install matching major version and set PG_TOOLS_DIR.');
+  throw new Error(`Set PG_TOOLS_DIR to the directory containing PostgreSQL ${major} pg_dump and pg_restore.`);
 })();
 const listener = createServer(); await new Promise<void>(done => listener.listen(0, '127.0.0.1', done));
 const port = (listener.address() as { port: number }).port; await new Promise<void>(done => listener.close(() => done()));
@@ -79,6 +98,7 @@ const pg = {
 };
 const results: string[] = [];
 let pool: Pool;
+let appPool: Pool | undefined;
 function observePool(target: Pool): Pool {
   target.on('error', error => console.error('PostgreSQL idle client error:', (error as Error & { code?: string }).code ?? error.message));
   return target;
@@ -104,6 +124,8 @@ function appFor(currentPool: Pool) {
   return createApp({ apiKey: 'mock-provider-no-real-api-call', fetchImpl: provider, auth: { pool: currentPool, sessionSecret, secureCookie: false } });
 }
 try {
+  const { stdout: version } = await execute(join(bin, `postgres${extension}`), ['--version']);
+  console.log(version.trim(), 'with matching pg_dump and pg_restore');
   await pg.initialise(); await pg.start(); await pg.createDatabase('ninegrid_test'); await pg.createDatabase('ninegrid_restore'); await pg.createDatabase('ninegrid_legacy');
   const legacyPool = observePool(new Pool({ connectionString: url('ninegrid_legacy'), max: 2 }));
   const migrationFiles=(await readdir(resolve('server/migrations'))).filter(name=>/^\d+_[a-z0-9_-]+\.sql$/i.test(name)).sort();
@@ -139,7 +161,7 @@ try {
   process.env.UPLOAD_DIR = join(root, 'uploads');
   // Keep API traffic on its own pool so direct assertion queries cannot close
   // the pool backing request handlers during the real-PostgreSQL regression.
-  const appPool = observePool(new Pool({ connectionString: url('ninegrid_test'), max: 6 }));
+  appPool = observePool(new Pool({ connectionString: url('ninegrid_test'), max: 6 }));
   const app = appFor(appPool);
   testServer = app.listen(0, '127.0.0.1'); await new Promise<void>(done => testServer!.once('listening', done));
   const testAddress = testServer.address() as import('node:net').AddressInfo;
@@ -370,7 +392,7 @@ try {
   const counts = async (p: Pool) => (await p.query('SELECT (SELECT count(*) FROM users) AS users,(SELECT count(*) FROM seasons) AS seasons,(SELECT count(*) FROM reward_ledger) AS rewards,(SELECT count(*) FROM review_receipts) AS receipts,(SELECT count(*) FROM trade_cancellations) AS cancellations,(SELECT count(*) FROM economy_operations) AS trades,(SELECT count(*) FROM inventory_sales) AS sales,(SELECT count(*) FROM attachments) AS attachments')).rows[0];
   const before = await counts(pool);
   await new Promise<void>(done => testServer!.close(() => done())); testServer = undefined;
-  await appPool.end();
+  await appPool.end(); appPool = undefined;
   await pool.end(); await pg.stop(); await pg.start(); pool = observePool(new Pool({ connectionString: url('ninegrid_test') }));
   assert.deepEqual(await counts(pool), before); results.push('native PostgreSQL restart preserves users, seasons, rewards and attachments');
   const dump = join(root, 'backup.dump');
@@ -382,7 +404,7 @@ try {
   for (const file of await readdir(attachmentBackup)) await cp(join(attachmentBackup, file), join(attachmentRestore, file));
   const pgEnvironment = { ...process.env, PGPASSWORD: password };
   await execute(join(pgToolsDir, `pg_dump${extension}`), ['-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', '-d', 'ninegrid_test', '--format=custom', '--no-owner', '--file', dump], { env: pgEnvironment, cwd: pgToolsDir });
-  await execute(join(pgToolsDir, `pg_restore${extension}`), ['-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', '-d', 'ninegrid_restore', '--no-owner', dump], { env: pgEnvironment, cwd: pgToolsDir });
+  await execute(join(pgToolsDir, `pg_restore${extension}`), ['-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', '-d', 'ninegrid_restore', '--exit-on-error', '--no-owner', dump], { env: pgEnvironment, cwd: pgToolsDir });
   const restored = observePool(new Pool({ connectionString: url('ninegrid_restore') }));
   assert.deepEqual(await counts(restored), before);
   const files = await restored.query('SELECT storage_key,sha256 FROM attachments');
@@ -395,4 +417,9 @@ try {
     console.log('Browser verification server: http://127.0.0.1:8791');
     await new Promise<void>(done => { process.once('SIGINT', () => server.close(() => done())); process.once('SIGTERM', () => server.close(() => done())); });
   }
-} finally { if (testServer) await new Promise<void>(done => testServer!.close(() => done())); await pool!?.end().catch(() => undefined); await pg.stop().catch(() => undefined); }
+} finally {
+  if (testServer) await new Promise<void>(done => testServer!.close(() => done()));
+  await appPool?.end().catch(() => undefined);
+  await pool!?.end().catch(() => undefined);
+  await pg.stop();
+}

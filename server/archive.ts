@@ -170,7 +170,7 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
       }
       const existing = await client.query('SELECT request_hash,result FROM economy_operations WHERE user_id=$1 AND operation_id=$2', [ownerOf(req), operationId]);
       if (existing.rows[0]) { if (existing.rows[0].request_hash !== requestHash) { await client.query('ROLLBACK'); res.status(409).json({ error: 'IDEMPOTENCY_KEY_REUSED' }); return; } await client.query('COMMIT'); res.json({ purchase: existing.rows[0].result, idempotent: true }); return; }
-      const debit = await client.query(`UPDATE wallets SET balance=balance-$1 WHERE user_id=$2 AND currency='learning-coin' AND balance >= $1 RETURNING balance`, [total, ownerOf(req)]);
+      const debit = await client.query(`UPDATE wallets SET balance = balance - $1::bigint WHERE user_id=$2 AND currency='learning-coin' AND balance >= $1 RETURNING balance`, [total, ownerOf(req)]);
       if (!debit.rowCount) { await client.query('ROLLBACK'); res.status(409).json({ error: 'INSUFFICIENT_BALANCE', required: total }); return; }
       const item = rarityBoxItem(box.id); item.quantity = quantity;
       const existingStock = await client.query('SELECT quantity FROM inventory_items WHERE user_id=$1 AND item_id=$2 FOR UPDATE', [ownerOf(req), item.itemId]);
@@ -202,7 +202,7 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
       if (existing.rows[0]) { if (existing.rows[0].request_hash !== requestHash) { await client.query('ROLLBACK'); res.status(409).json({ error: 'IDEMPOTENCY_KEY_REUSED' }); return; } await client.query('COMMIT'); res.json({ opening: existing.rows[0].result, idempotent: true }); return; }
       const stock = await client.query('SELECT quantity FROM inventory_items WHERE user_id=$1 AND item_id=$2 FOR UPDATE', [ownerOf(req), item.itemId]);
       if (!stock.rows[0] || Number(stock.rows[0].quantity) < quantity) { await client.query('ROLLBACK'); res.status(409).json({ error: 'INSUFFICIENT_BOXES', available: Number(stock.rows[0]?.quantity ?? 0) }); return; }
-      await client.query('UPDATE inventory_items SET quantity=quantity-$1 WHERE user_id=$2 AND item_id=$3', [quantity, ownerOf(req), item.itemId]);
+      await client.query('UPDATE inventory_items SET quantity = quantity - $1::integer WHERE user_id=$2 AND item_id=$3', [quantity, ownerOf(req), item.itemId]);
       const results = Array.from({ length: quantity }, (_, index) => ({ opening: index + 1, ...drawCatalogItem(box.pool), pool: box.pool }));
       for (const result of results) {
         const reward = result.item;
@@ -234,7 +234,7 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
       if (row.state.progress[taskId]?.status === 'completed' || !isTaskUnlocked(row.state.campaign, row.state.progress, taskId)) { await client.query('ROLLBACK'); res.status(409).json({ error: 'CHALLENGE_TASK_NOT_AVAILABLE' }); return; }
       const recent = await client.query('SELECT 1 FROM challenge_runs WHERE user_id=$1 AND started_at>now()-interval \'24 hours\' AND status IN (\'active\',\'evaluating\',\'passed\',\'failed\',\'abandoned\') LIMIT 1', [ownerOf(req)]);
       if (recent.rowCount) { await client.query('ROLLBACK'); res.status(429).json({ error: 'DAILY_CHALLENGE_LIMIT' }); return; }
-      const debit = await client.query(`UPDATE wallets SET balance=balance-$1 WHERE user_id=$2 AND currency='learning-coin' AND balance >= $1 RETURNING balance`, [tier.entryFee, ownerOf(req)]);
+      const debit = await client.query(`UPDATE wallets SET balance = balance - $1::bigint WHERE user_id=$2 AND currency='learning-coin' AND balance >= $1 RETURNING balance`, [tier.entryFee, ownerOf(req)]);
       if (!debit.rowCount) { await client.query('ROLLBACK'); res.status(409).json({ error: 'INSUFFICIENT_BALANCE', required: tier.entryFee }); return; }
       const id = randomUUID(); const deadline = new Date(Date.now() + (tier.minutes * 2 + 15) * 60_000);
       const prompt = `基于已学习任务「${task.title}」独立完成挑战。\n\n任务目标：${task.brief}\n\n提交可检查的解释、步骤或作品证据；先提交，再显示标准。`;
@@ -418,7 +418,7 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
         res.status(409).json({ error: 'QUOTE_CHANGED' });
         return;
       }
-      for (const item of items) await client.query('UPDATE inventory_items SET quantity=quantity-$1 WHERE user_id=$2 AND item_id=$3', [item.quantity, ownerOf(req), item.itemId]);
+      for (const item of items) await client.query('UPDATE inventory_items SET quantity = quantity - $1::integer WHERE user_id=$2 AND item_id=$3', [item.quantity, ownerOf(req), item.itemId]);
       const credited=await client.query(`INSERT INTO wallets(user_id,currency,balance) VALUES($1,'learning-coin',$2)
         ON CONFLICT(user_id,currency) DO UPDATE SET balance=wallets.balance+EXCLUDED.balance WHERE wallets.balance <= 9007199254740991-EXCLUDED.balance RETURNING balance`, [ownerOf(req), total]);
       if(!credited.rowCount){await client.query('ROLLBACK');res.status(409).json({error:'WALLET_LIMIT'});return;}

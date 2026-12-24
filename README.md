@@ -76,7 +76,7 @@ Ubuntu 部署使用独立 PostgreSQL 与持久附件卷；`APP_PORT` 默认仅�
 3. 执行 `docker compose config --quiet` 检查配置，再执行 `docker compose up -d --build`。应用启动时自动迁移数据库；Nginx/Caddy 等 TLS 反向代理应转发到本机 `127.0.0.1:8787`。
 4. TLS 反向代理转发至 `127.0.0.1:8787`，并仅在确认可信代理跳数后设置 `TRUST_PROXY=1`。备份：`sh scripts/backup-db.sh ./backups`，会生成数据库、私有图片附件和校验文件。恢复到隔离的新数据库：`RESTORE_DB=ninegrid_restore sh scripts/restore-db.sh ./backups/文件.dump ./backups/附件.tar.gz`；脚本拒绝覆盖当前配置的应用数据库，并将附件恢复到单独目录。
 
-`npm run test:postgres` 在本机启动临时原生 PostgreSQL，并验证重复迁移、注册/登录、所有权隔离、存档读写、并发奖励、证据版本、私有附件、服务重启和独立库备份恢复；Windows 需安装 PostgreSQL 客户端工具，非标准目录用 `PG_TOOLS_DIR` 指定。Ubuntu 集成部署和真实 DeepSeek/YouTube 在线请求需分别报告；缺少外部密钥时不会把模拟测试描述成在线验证。浏览器端保留原始本机档案，确认导入时服务器会将旧成果记为自行完成，不采信旧钱包或 AI 标记。
+`npm run test:postgres` 在本机启动临时原生 PostgreSQL，并验证重复迁移、注册/登录、所有权隔离、存档读写、并发奖励、证据版本、私有附件、服务重启和独立库备份恢复；测试默认使用项目依赖中的 PostgreSQL。用 `PG_BIN_DIR` 选择其他版本的 `bin` 目录（需含 postgres、initdb、pg_ctl），例如 Ubuntu 的 `/usr/lib/postgresql/16/bin`。备份和恢复需要同主版本的 pg_dump 和 pg_restore，可用 `PG_TOOLS_DIR` 指定其目录。所有测试数据都写入新建的临时集群，版本不匹配会在初始化前退出。Ubuntu 集成部署和真实 DeepSeek/YouTube 在线请求需分别报告；缺少外部密钥时不会把模拟测试描述成在线验证。浏览器端保留原始本机档案，确认导入时服务器会将旧成果记为自行完成，不采信旧钱包或 AI 标记。
 
 ## 方法出处
 

@@ -23,7 +23,7 @@ import type { LearningState } from '../shared/types';
 
 async function fixture() {
   const memory = newDb();
-  memory.public.registerFunction({ name: 'gen_random_uuid', returns: DataType.uuid, implementation: randomUUID });
+  memory.public.registerFunction({ name: 'gen_random_uuid', returns: DataType.uuid, impure: true, implementation: randomUUID });
   const adapter = memory.adapters.createPg();
   const pool = new adapter.Pool() as unknown as Pool;
   await pool.query('CREATE TABLE users (id uuid PRIMARY KEY)');
@@ -117,8 +117,8 @@ describe('server-owned learning archives', () => {
     const { app, pool, directory } = await fixture();
     const owner = '00000000-0000-4000-8000-000000000001';
     const other = '00000000-0000-4000-8000-000000000002';
-    const purchase = { operationId: '80000000-0000-4000-8000-000000000001', boxId: 'small-safe', quantity: 1, expectedUserId: owner };
-    const opening = { ...purchase, operationId: '80000000-0000-4000-8000-000000000002' };
+    const purchase = { operationId: '80000000-0000-4000-8000-000000000001', boxId: 'small-safe', quantity: 2, expectedUserId: owner };
+    const opening = { ...purchase, quantity: 1, operationId: '80000000-0000-4000-8000-000000000002' };
     try {
       await pool.query("INSERT INTO wallets(user_id,currency,balance) VALUES($1,'learning-coin',1000000)", [owner]);
       await request(app).post('/api/shop/purchase').send({ ...purchase, expectedUserId: other }).expect(409);
@@ -127,14 +127,19 @@ describe('server-owned learning archives', () => {
       const bought = await request(app).post('/api/shop/purchase').send(purchase).expect(201);
       const duplicate = await request(app).post('/api/shop/purchase').send(purchase).expect(200);
       expect(duplicate.body).toMatchObject({ idempotent: true, purchase: bought.body.purchase });
-      await request(app).post('/api/shop/purchase').send({ ...purchase, quantity: 2 }).expect(409);
+      expect(bought.body.purchase.balance).toBe(600000);
+      await request(app).post('/api/shop/purchase').send({ ...purchase, quantity: 1 }).expect(409);
       const opened = await request(app).post('/api/inventory/open').send(opening).expect(201);
       const replay = await request(app).post('/api/inventory/open').send(opening).expect(200);
       expect(replay.body.opening).toEqual(opened.body.opening);
       const confirm = await request(app).get('/api/operations/' + opening.operationId + '?kind=open').expect(200);
       expect(confirm.body.result).toEqual(opened.body.opening);
       await request(app).get('/api/operations/' + opening.operationId + '?kind=open').set('x-test-user', other).expect(404);
-      expect(Number((await pool.query('SELECT balance FROM wallets WHERE user_id=$1', [owner])).rows[0].balance)).toBe(800000);
+      expect(Number((await pool.query('SELECT balance FROM wallets WHERE user_id=$1', [owner])).rows[0].balance)).toBe(600000);
+      const stock = await pool.query('SELECT quantity FROM inventory_items WHERE user_id=$1 AND item_id=$2', [owner, bought.body.purchase.itemId]);
+      expect(stock.rows).toEqual([{ quantity: 1 }]);
+      const acquisitions = await pool.query('SELECT source_type FROM inventory_acquisitions WHERE user_id=$1 ORDER BY source_type', [owner]);
+      expect(acquisitions.rows).toEqual([{ source_type: 'box-open' }, { source_type: 'purchase' }]);
       expect((await pool.query('SELECT operation_id FROM economy_operations WHERE user_id=$1', [owner])).rows).toHaveLength(2);
     } finally {
       await pool.end();

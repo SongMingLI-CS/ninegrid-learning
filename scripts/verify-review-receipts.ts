@@ -94,7 +94,8 @@ export async function verifyCompetingReviews(pool: Pool, userId: string, seasonI
       balance: Number(row.balance ?? 0), rewards: Number(row.rewards), receipts: Number(row.receipts) };
   };
   const before = await read();
-  const due = new Date(Date.now() - 1000).toISOString();
+  // Backdating can put the due time before the preceding review on fast runs.
+  const due = new Date().toISOString();
   before.card.dueAt = due;
   const prepared = await pool.query(`UPDATE seasons SET state=$1,revision=revision+1
     WHERE id=$2 AND owner_user_id=$3 AND revision=$4 RETURNING revision`,
