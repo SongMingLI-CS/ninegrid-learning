@@ -31,7 +31,7 @@ const WarehouseScreen = lazy(() => import('./components/WarehouseScreen').then(m
 const ShopScreen = lazy(() => import('./components/ShopScreen').then(module => ({ default: module.ShopScreen })));
 const ChallengesScreen = lazy(() => import('./components/ChallengesScreen').then(module => ({ default: module.ChallengesScreen })));
 const ProfileScreen = lazy(() => import('./components/ProfileScreen').then(module => ({ default: module.ProfileScreen })));
-import { apiFetch, detectService } from './lib/api';
+import { AccountChangedError, apiFetch, detectService } from './lib/api';
 import { accountRequest } from './lib/accountRequest';
 import { rawGuestBackup, setStorageScope } from './lib/storage';
 import { type ReviewDraft, type ReviewScope, readReviewDraft, replaceReviewDraft } from './lib/reviewDraft';
@@ -61,6 +61,30 @@ type BlueprintPreview = {
   campaign: Campaign;
   draft?: { id: string; revision: number };
 };
+
+type ActivationIssue = { message: string; retryable: boolean };
+
+function activationFailure(hasDraft: boolean, status?: number, code?: string): ActivationIssue {
+  const stop = (message: string) => ({ message, retryable: false });
+  if (status === 401 || status === 403 || code === 'ACCOUNT_CHANGED' || code === 'CSRF_INVALID')
+    return stop('登录状态已变更，请重新登录原账号，再核对赛季和课程草稿。');
+  if (code === 'SEASON_SELECTION_CONFLICT')
+    return stop('当前赛季已在其他设备变更。请刷新页面，核对正在学习的赛季。');
+  if (code === 'DRAFT_REVISION_CONFLICT')
+    return stop('草稿已在其他设备更新。请刷新页面，重新预览最新草稿。');
+  if (code === 'DRAFT_NOT_FOUND')
+    return stop('找不到这份草稿，可能已经过期。请刷新页面，核对赛季和草稿列表。');
+  if (code === 'DRAFT_TARGET_MISMATCH')
+    return stop('服务器课程与这份预览不一致。请刷新页面，重新核对课程。');
+  if (code === 'DRAFT_NOT_READY')
+    return stop('这份草稿尚未准备好。请刷新页面，恢复草稿后继续生成。');
+  if (status && status >= 400 && status < 500 && status !== 408 && status !== 429)
+    return stop('服务器未接受本次确认。请刷新页面，核对课程和赛季。');
+  // Only a saved draft has a stable activation identity on the server.
+  return hasDraft
+    ? { message: '未收到服务器确认，课程可能已创建。请用这份草稿重新核对，不会重复创建。', retryable: true }
+    : stop('未收到服务器确认，课程可能已创建。请先刷新页面，查看赛季列表，避免重复创建。');
+}
 
 const defaultGoal = NUMPY_DEMO_CAMPAIGN.goal;
 const defaultReward = '把第一个真正能用的小工具部署起来';
@@ -119,7 +143,12 @@ function App() {
   const [saveError, setSaveError] = useState(loaded.warning ?? '');
   const [syncStatus, setSyncStatus] = useState<'loading' | 'saving' | 'saved' | 'error' | 'conflict'>('loading');
   const [allowOverwrite, setAllowOverwrite] = useState(false);
-  const [blueprint, setBlueprint] = useState<BlueprintPreview | null>(null);
+  const [blueprint, replaceBlueprint] = useState<BlueprintPreview | null>(null);
+  const [activationIssue, setActivationIssue] = useState<ActivationIssue | null>(null);
+  const setBlueprint = (next: BlueprintPreview | null) => {
+    setActivationIssue(null);
+    replaceBlueprint(next);
+  };
   const activationInFlight = useRef(false);
   const [activating, setActivating] = useState(false);
   const [generationDraft, setGenerationDraft] = useState<GenerationDraft | null>(null);
@@ -777,12 +806,13 @@ function App() {
   };
 
   const activateBlueprint = async () => {
-    if (!blueprint || busy || activationInFlight.current) return;
+    if (!blueprint || busy || activationInFlight.current || activationIssue?.retryable === false) return;
     const { campaign: pendingCampaign, draft: target } = blueprint;
     if (accountUser) {
       const scope = archiveRequest.current;
       const selection = seasonSelectionRevisionRef.current;
       activationInFlight.current = true;
+      setActivationIssue(null);
       setActivating(true);
       try {
         const signal = requestSignal(20000, scope?.signal);
@@ -792,12 +822,19 @@ function App() {
         const response = await accountRequest(accountUser?.id, target ? '/api/generation-drafts/' + target.id + '/activate' : '/api/seasons', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(confirmation), signal,
         });
-        const payload = await response.json();
+        const payload = await response.json().catch(() => null);
         checkActive(signal);
-        if (!response.ok) throw new Error(payload.error ?? payload.code ?? '新赛季创建失败');
+        if (scope !== archiveRequest.current) return;
+        if (!response.ok || !payload) {
+          setActivationIssue(activationFailure(!!target, response.status, payload?.code ?? payload?.error));
+          return;
+        }
         const season = payload.season as { id: string; revision: number; title: string; state: LearningState };
-        if (!season?.state?.campaign || (target && season.state.campaign.id !== pendingCampaign.id))
-          throw new Error('服务器课程与预览不一致，请刷新后核对');
+        if (!season?.id || !season.state?.campaign?.stages?.[0]?.tasks?.[0]?.id ||
+            (target && season.state.campaign.id !== pendingCampaign.id)) {
+          setActivationIssue(activationFailure(!!target, response.status, 'DRAFT_TARGET_MISMATCH'));
+          return;
+        }
         if (target && (payload.currentSeasonId !== season.id || selection !== seasonSelectionRevisionRef.current)) {
           setSavedGenerationDrafts(previous => previous.filter(item => item.id !== target.id));
           setBlueprint(null); setGenerationDraft(null); setGoalOpen(false);
@@ -809,7 +846,10 @@ function App() {
         setServerSeasons(previous => [season, ...previous.filter(item => item.id !== season.id)]); setState(season.state); setSelectedStage(0); setSelectedTaskId(season.state.campaign.stages[0].tasks[0].id);
         setGoalOpen(false); setSettingsOpen(false); setBlueprint(null); setGenerationDraft(null); setSavedGenerationDrafts(previous => previous.filter(item => item.id !== target?.id)); setStartedAt(null); setSeconds(0); setTab('missions'); setSelectedChainId('');
         flash({ title: '独立学习赛季已部署', body: `${season.state.campaign.title} 已保存到你的服务器档案。`, tone: 'success' });
-      } catch (error) { if (!scope?.signal.aborted) setSaveError(`新赛季未同步：${error instanceof Error ? error.message : '请求失败'}。草稿和当前赛季都已保留。`); }
+      } catch (error) {
+        if (!scope?.signal.aborted && scope === archiveRequest.current)
+          setActivationIssue(activationFailure(!!target, error instanceof AccountChangedError ? 401 : undefined));
+      }
       finally { activationInFlight.current = false; setActivating(false); }
       return;
     }
@@ -908,6 +948,7 @@ function App() {
     if (sourceMaterial.length > 20_000) { setGenerationMessage(`材料共 ${sourceMaterial.length} 字符，当前上限 20000。请手动选择并保留需要使用的页码或段落范围；系统不会静默截断。`); return; }
     const budget = planCurriculumBudget({ days, dailyMinutes });
     if (!budget.feasible) { setGenerationMessage(budget.suggestion ?? budget.rationale); return; }
+    setBlueprint(null);
     setBusy('generate'); setGenerationMessage('准备课程总纲…');
     const controller = new AbortController();
     activeRequest.current = controller;
@@ -1481,7 +1522,7 @@ function App() {
        <ProfileScreen key={accountUser.id} userId={accountUser.id} account={accountUser.email} currentSeasonId={currentSeasonId} onExit={exitStandalone} onLogout={()=>void logout()} onNavigate={navigateRoute} onCreateSeason={()=>{navigateRoute('/');setGoalOpen(true);}} onSelectSeason={switchServerSeason} onContinueSeason={continueProfileSeason} onFlushSeason={flushProfileSeason} onLifecycleChanged={applyLifecycle}/>}</Suspense>;
   }
 
-  const goalDialog = goalOpen && <GoalModal goal={goal} level={level} days={days} minutes={dailyMinutes} reward={reward} connection={connection} model={model} busy={busy === 'generate'} apiKey={apiKey} sourceMaterial={sourceMaterial} language={languagePreference} inferred={extractedPreferences} preview={blueprint?.campaign ?? null} activating={activating} generationMessage={generationMessage} onGoal={handleGoalText} onLevel={setLevel} onDays={setDays} onMinutes={setDailyMinutes} onReward={setReward} onSourceMaterial={setSourceMaterial} onLanguage={setLanguagePreference} onModel={setModel} onApiKey={setApiKey} onLoadNumpy={loadNumpyBlueprint} onAccept={activateBlueprint} onCancelGeneration={() => activeRequest.current?.abort()} onFile={async event=>{const file=event.target.files?.[0];if(!file)return;try{if(file.size>2000000)throw new Error('文本材料不能超过 2 MB');const text=await file.text();setSourceMaterial(text);flash({title:'材料已读取',body:`已完整读取 ${file.name}，共 ${text.length} 字符。${text.length>20000?'超出 20000 字符生成上限，请在文本框中手动截取并注明范围。':'内容可作为课程资料依据。'}`,tone:text.length>20000?'warning':'success'});}catch(error){flash({title:'材料读取失败',body:error instanceof Error?error.message:'请粘贴纯文本材料。',tone:'warning'});}finally{event.target.value='';}}} onClose={() => { if(busy==='generate')activeRequest.current?.abort(); setGoalOpen(false); setApiKey(''); }} onGenerate={runGeneration}/>;
+  const goalDialog = goalOpen && <GoalModal goal={goal} level={level} days={days} minutes={dailyMinutes} reward={reward} connection={connection} model={model} busy={busy === 'generate'} apiKey={apiKey} sourceMaterial={sourceMaterial} language={languagePreference} inferred={extractedPreferences} preview={blueprint?.campaign ?? null} activating={activating} activationIssue={activationIssue} generationMessage={generationMessage} onGoal={handleGoalText} onLevel={setLevel} onDays={setDays} onMinutes={setDailyMinutes} onReward={setReward} onSourceMaterial={setSourceMaterial} onLanguage={setLanguagePreference} onModel={setModel} onApiKey={setApiKey} onLoadNumpy={loadNumpyBlueprint} onAccept={activateBlueprint} onCancelGeneration={() => activeRequest.current?.abort()} onFile={async event=>{const file=event.target.files?.[0];if(!file)return;try{if(file.size>2000000)throw new Error('文本材料不能超过 2 MB');const text=await file.text();setSourceMaterial(text);flash({title:'材料已读取',body:`已完整读取 ${file.name}，共 ${text.length} 字符。${text.length>20000?'超出 20000 字符生成上限，请在文本框中手动截取并注明范围。':'内容可作为课程资料依据。'}`,tone:text.length>20000?'warning':'success'});}catch(error){flash({title:'材料读取失败',body:error instanceof Error?error.message:'请粘贴纯文本材料。',tone:'warning'});}finally{event.target.value='';}}} onClose={() => { if(busy==='generate')activeRequest.current?.abort(); setGoalOpen(false); setApiKey(''); }} onGenerate={runGeneration}/>;
   if (accountUser && !serverArchive.current) {
     return <main className="account-gate">
       <section className="account-panel">
@@ -1796,10 +1837,16 @@ function editorKeyDown(event: React.KeyboardEvent<HTMLElement>, dismiss?: () => 
   }
 }
 
-function GoalModal({ goal, level, days, minutes, reward, connection, model, busy, activating, apiKey, sourceMaterial, language, inferred, preview, generationMessage, onGoal, onLevel, onDays, onMinutes, onReward, onSourceMaterial, onLanguage, onModel, onApiKey, onLoadNumpy, onAccept, onCancelGeneration, onFile, onClose, onGenerate }: { goal: string; level: string; days: number; minutes: number; reward: string; connection: Connection; model: string; busy: boolean; activating: boolean; apiKey: string; sourceMaterial: string; language: 'en'|'zh'|'mixed'; inferred: ExtractedGoalPreferences; preview: Campaign|null; generationMessage: string; onGoal:(s:string)=>void; onLevel:(s:string)=>void; onDays:(n:number)=>void; onMinutes:(n:number)=>void; onReward:(s:string)=>void; onSourceMaterial:(s:string)=>void; onLanguage:(s:'en'|'zh'|'mixed')=>void; onModel:(s:string)=>void; onApiKey:(s:string)=>void; onLoadNumpy:()=>void; onAccept:()=>void; onCancelGeneration:()=>void; onFile:(e:React.ChangeEvent<HTMLInputElement>)=>void; onClose:()=>void; onGenerate:()=>void }) {
+function GoalModal({ goal, level, days, minutes, reward, connection, model, busy, activating, activationIssue, apiKey, sourceMaterial, language, inferred, preview, generationMessage, onGoal, onLevel, onDays, onMinutes, onReward, onSourceMaterial, onLanguage, onModel, onApiKey, onLoadNumpy, onAccept, onCancelGeneration, onFile, onClose, onGenerate }: { goal: string; level: string; days: number; minutes: number; reward: string; connection: Connection; model: string; busy: boolean; activating: boolean; activationIssue: ActivationIssue | null; apiKey: string; sourceMaterial: string; language: 'en'|'zh'|'mixed'; inferred: ExtractedGoalPreferences; preview: Campaign|null; generationMessage: string; onGoal:(s:string)=>void; onLevel:(s:string)=>void; onDays:(n:number)=>void; onMinutes:(n:number)=>void; onReward:(s:string)=>void; onSourceMaterial:(s:string)=>void; onLanguage:(s:'en'|'zh'|'mixed')=>void; onModel:(s:string)=>void; onApiKey:(s:string)=>void; onLoadNumpy:()=>void; onAccept:()=>void; onCancelGeneration:()=>void; onFile:(e:React.ChangeEvent<HTMLInputElement>)=>void; onClose:()=>void; onGenerate:()=>void }) {
   const editor = useEditorFocus();
-  return <div className="modal-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !busy) onClose(); }}><section ref={editor} onKeyDown={event => editorKeyDown(event, busy || activating ? undefined : onClose)} className="goal-modal" role="dialog" aria-modal="true" aria-labelledby="goal-modal-title">
-    <div className="modal-topline"><span><Sparkles size={15}/> 新建课程</span><button className="icon-button" onClick={onClose} aria-label="关闭"><X size={18}/></button></div>
+  const notice = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (!activationIssue || !notice.current) return;
+    notice.current.focus({ preventScroll: true });
+    notice.current.scrollIntoView?.({ block: 'center' });
+  }, [activationIssue]);
+  return <div className="modal-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !busy && !activating) onClose(); }}><section ref={editor} onKeyDown={event => editorKeyDown(event, busy || activating ? undefined : onClose)} className="goal-modal" role="dialog" aria-modal="true" aria-labelledby="goal-modal-title">
+    <div className="modal-topline"><span><Sparkles size={15}/> 新建课程</span><button className="icon-button" disabled={activating} onClick={onClose} aria-label="关闭"><X size={18}/></button></div>
     <div className="modal-heading"><span className="modal-icon"><Target size={19}/></span><div><h2 id="goal-modal-title">{preview ? '课程蓝图 · 部署前预览' : '输入你想学习的内容。'}</h2><p>自然语言、教学大纲或考试范围均可；AI 会先给出课程蓝图，确认后才开始保存为新目标。</p></div></div>
     {!preview && <><label className="form-field goal-field"><span><b>01</b>你想学习什么？</span><textarea value={goal} onChange={event => onGoal(event.target.value)} minLength={12} maxLength={8000} placeholder="例如：我刚学 NumPy 的 ndarray、shape、dtype，希望四周后能独立完成基础数据处理，为机器学习做准备。每天一小时，英文为主、中文辅助。我看讲解能懂，但自己经常不会写代码。" /><small className="field-hint">系统会从描述中提取起点、预算、周期与偏好；生成后请核对蓝图再确认。</small>{(inferred.days||inferred.dailyMinutes||inferred.language)&&<small className="extracted-preferences">识别到：{inferred.days?`${inferred.days} 天`:'周期未提取'} · {inferred.dailyMinutes?`${inferred.dailyMinutes} 分钟/日`:'每日预算使用可编辑默认值'} · {inferred.language==='en'?'英文':inferred.language==='zh'?'中文':'英文为主、中文辅助'}；下方字段已更新，可直接修改。</small>}</label>
     <label className="form-field material-field"><span><b>02</b>课程大纲 / 知识点 / 考试范围 <small>可选，可粘贴或读取本地纯文本文件</small></span><textarea value={sourceMaterial} onChange={event=>onSourceMaterial(event.target.value)} placeholder="粘贴教材目录、课程大纲或你整理的知识点。链接请粘贴实际摘录；应用不会假装已读取网页。"/><input aria-label="读取本地文本材料" type="file" accept=".txt,.md,.csv,text/plain,text/markdown" onChange={onFile}/><small className={`field-hint ${sourceMaterial.length>20000?'field-error':''}`}>已读取 {sourceMaterial.length} / 20000 字符。超限时不会截断冒充完整阅读；请手动选择范围并保留页码或段落说明。只有所贴文本会被用于生成。</small></label>
@@ -1813,7 +1860,17 @@ function GoalModal({ goal, level, days, minutes, reward, connection, model, busy
     <div className="method-callout"><Orbit size={16}/><span><strong>这条行动线会如何学习</strong><small>持续调查概念关系 → 关掉资料主动回忆 → 产出作品 → 按记忆情况安排复习。阶段梯度帮助开始和坚持，不以连续时长发奖。</small></span></div>
     {!preview && generationMessage && <p className="source-provenance" role="status" aria-live="polite">生成进度：{generationMessage}</p>}
     {preview?.seasonalCollectible&&<section className="season-collectible-preview"><span>本赛季限定红色收藏 · 预览</span><strong>{preview.seasonalCollectible.name}</strong><p>{preview.seasonalCollectible.story}</p><small>{preview.seasonalCollectible.appearance}</small><small>获得条件：完成“{preview.stages.at(-1)?.tasks.find(task=>task.id===preview.seasonalCollectible?.finalTaskId)?.title??preview.stages.at(-1)?.gateTaskIds?.[0]??'最终阶段验收'}”并通过 AI 核验；限定藏品每个学习目标仅领取一次，不可出售。</small></section>}
-    <div className="modal-actions"><span>旧赛季会保留；示例无需 API，生成真实蓝图需要 Key。</span>{activating ? <span role="status">正在核对课程…</span> : busy ? <button className="text-button" onClick={onCancelGeneration}>取消生成</button> : <><button className="text-button" onClick={onLoadNumpy}>预览离线 NumPy 示例</button>{preview ? <button className="modal-submit" onClick={onAccept}><Check size={15}/>确认蓝图并开始</button> : <button className="modal-submit" onClick={onGenerate} disabled={goal.trim().length < 12}><Crosshair size={16}/>{generationMessage.includes('生成中断')||generationMessage.includes('生成已取消')||generationMessage.includes('服务器草稿已恢复')?'继续生成':'生成课程蓝图'}<ArrowRight size={15}/></button>}</>}</div>
+    {activationIssue && <p className="activation-issue" ref={notice} tabIndex={-1} role="alert">{activationIssue.message}</p>}
+    <div className="modal-actions">
+      {!activationIssue && <span>旧赛季会保留。示例可离线预览，生成新课程需要连接模型。</span>}
+      {activating ? <span role="status">正在核对课程…</span> : busy ?
+        <button className="text-button" onClick={onCancelGeneration}>取消生成</button> : <>
+          <button className="text-button" onClick={onLoadNumpy}>预览离线 NumPy 示例</button>
+          {preview ? (!activationIssue || activationIssue.retryable) &&
+            <button className="modal-submit" onClick={onAccept}><Check size={15}/>{activationIssue ? '重新核对并进入课程' : '确认蓝图并开始'}</button> :
+            <button className="modal-submit" onClick={onGenerate} disabled={goal.trim().length < 12}><Crosshair size={16}/>{generationMessage.includes('生成中断')||generationMessage.includes('生成已取消')||generationMessage.includes('服务器草稿已恢复')?'继续生成':'生成课程蓝图'}<ArrowRight size={15}/></button>}
+        </>}
+    </div>
   </section></div>;
 }
 

@@ -352,7 +352,9 @@ describe('NumPy learning flow in the interface', () => {
     });
   });
 
-  function previewFixture(replayOnOtherDevice = false) {
+  function previewFixture(replayOnOtherDevice = false, firstAttempt?: 'lost' | 'changed' | 'stale' | 'delayed' | 'csrf' | 'selection' | 'missing' | 'mismatch') {
+    let release: (() => void) | undefined;
+    const held = new Promise<void>(resolve => { release = resolve; });
     const initial = { ...createInitialState(), campaign: NUMPY_DEMO_CAMPAIGN, progress: createProgressForCampaign(NUMPY_DEMO_CAMPAIGN) };
     const season = { id: '00000000-0000-4000-8000-000000000001', revision: 1, state: initial, lifecycleStatus: 'active' };
     const draft = {
@@ -367,7 +369,7 @@ describe('NumPy learning flow in the interface', () => {
       if (url === '/api/status') return reply({ configured: false, model: 'offline', accounts: true });
       if (url === '/api/auth/me') return reply({ user: { id: 'learner-1', email: 'fixture@example.invalid' } });
       expect(new Headers(init?.headers).get('x-expected-user-id')).toBe('learner-1');
-      if (url === '/api/auth/csrf') return reply({ token: 'fixture' });
+      if (url === '/api/auth/csrf') return firstAttempt === 'csrf' ? reply({}, 401) : reply({ token: 'fixture' });
       if (url === '/api/seasons' && init?.method !== 'POST') return reply({ seasons: [season], currentSeasonId: season.id, selectionRevision: 1 });
       if (url === '/api/generation-drafts') return reply({ drafts: [draft] });
       if (url === '/api/inventory') return reply({ items: [] });
@@ -375,12 +377,21 @@ describe('NumPy learning flow in the interface', () => {
       if (init?.method === 'POST' && (url === '/api/seasons' || url.endsWith('/activate'))) {
         const data = JSON.parse(String(init.body));
         calls.push({ url, data });
+        if (calls.length === 1) {
+          if (firstAttempt === 'lost') throw new TypeError('NetworkError');
+          if (firstAttempt === 'changed') return reply({ code: 'ACCOUNT_CHANGED' }, 409);
+          if (firstAttempt === 'stale') return reply({ code: 'DRAFT_REVISION_CONFLICT' }, 409);
+          if (firstAttempt === 'selection') return reply({ code: 'SEASON_SELECTION_CONFLICT' }, 409);
+          if (firstAttempt === 'missing') return reply({ code: 'DRAFT_NOT_FOUND' }, 404);
+          if (firstAttempt === 'mismatch') return reply({ season, selectionRevision: 2, currentSeasonId: season.id });
+          if (firstAttempt === 'delayed') await held;
+        }
         const created = { ...season, id: 'new-season', state: data.state ?? { ...initial, campaign: draft.finalCampaign } };
         return reply({ season: created, selectionRevision: 2, currentSeasonId: replayOnOtherDevice ? season.id : created.id, idempotent: replayOnOtherDevice });
       }
       return reply({}, 404);
     });
-    return { calls, draft };
+    return { calls, draft, release: () => release?.() };
   }
 
   function draftListFixture() {
@@ -515,6 +526,75 @@ describe('NumPy learning flow in the interface', () => {
     expect(calls[0].url).toBe('/api/seasons');
     expect(calls[0].data).toMatchObject({ state: { campaign: { title: NUMPY_DEMO_CAMPAIGN.title } } });
     expect(await screen.findByRole('button', { name: '恢复生成草稿' })).toBeTruthy();
+  });
+
+  it('keeps a lost activation receipt visible inside the preview and retries only the same draft', async () => {
+    const { calls } = previewFixture(false, 'lost');
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: '恢复生成草稿' }));
+    const dialog = within(screen.getByRole('dialog'));
+    fireEvent.click(dialog.getByRole('button', { name: '确认蓝图并开始' }));
+    const alert = await dialog.findByRole('alert');
+    expect(alert.textContent).toMatch(/未收到.*确认.*可能已创建/);
+    expect(alert.textContent).toContain('不会重复创建');
+    expect(dialog.getByText('服务器保存的另一份课程')).toBeTruthy();
+    fireEvent.click(dialog.getByRole('button', { name: '重新核对并进入课程' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual(calls[0]);
+    expect(screen.queryByText(/未收到.*确认/)).toBeNull();
+    expect(screen.queryByText(/新赛季未同步/)).toBeNull();
+  });
+
+  it.each([
+    ['changed', /登录.*账号/], ['csrf', /登录.*账号/], ['stale', /草稿.*更新/],
+    ['selection', /当前赛季.*变更/], ['missing', /草稿.*过期/], ['mismatch', /课程.*不一致/],
+  ] as const)('avoids replay after a %s conflict and clears the error on preview replacement', async (reason, message) => {
+    const { calls } = previewFixture(false, reason);
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: '恢复生成草稿' }));
+    const dialog = within(screen.getByRole('dialog'));
+    fireEvent.click(dialog.getByRole('button', { name: '确认蓝图并开始' }));
+    const alert = await dialog.findByRole('alert');
+    expect(alert.textContent).toMatch(message);
+    expect(dialog.queryByRole('button', { name: '重新核对并进入课程' })).toBeNull();
+    expect(dialog.queryByRole('button', { name: '确认蓝图并开始' })).toBeNull();
+    fireEvent.click(dialog.getByRole('button', { name: '预览离线 NumPy 示例' }));
+    expect(dialog.queryByRole('alert')).toBeNull();
+    expect(dialog.getByRole('button', { name: '确认蓝图并开始' })).toBeTruthy();
+    expect(calls).toHaveLength(reason === 'csrf' ? 0 : 1);
+  });
+
+  it('prevents closing or submitting another preview until the active confirmation completes', async () => {
+    const { calls, release } = previewFixture(false, 'delayed');
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: '恢复生成草稿' }));
+    const panel = screen.getByRole('dialog');
+    const dialog = within(panel);
+    fireEvent.click(dialog.getByRole('button', { name: '确认蓝图并开始' }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect((dialog.getByRole('button', { name: '关闭' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.mouseDown(panel.parentElement!);
+    fireEvent.keyDown(panel, { key: 'Escape' });
+    expect(screen.getByRole('dialog')).toBe(panel);
+    expect(dialog.queryByRole('button', { name: '确认蓝图并开始' })).toBeNull();
+    release();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(calls).toHaveLength(1);
+  });
+
+  it('does not promise draft replay for an ordinary example season with an unknown outcome', async () => {
+    const { calls } = previewFixture(false, 'lost');
+    render(<App/>);
+    fireEvent.click(await screen.findByRole('button', { name: '恢复生成草稿' }));
+    const dialog = within(screen.getByRole('dialog'));
+    fireEvent.click(dialog.getByRole('button', { name: '预览离线 NumPy 示例' }));
+    fireEvent.click(dialog.getByRole('button', { name: '确认蓝图并开始' }));
+    const alert = await dialog.findByRole('alert');
+    expect(alert.textContent).toMatch(/刷新.*赛季/);
+    expect(alert.textContent).not.toContain('不会重复创建');
+    expect(calls[0].url).toBe('/api/seasons');
+    expect(dialog.queryByRole('button', { name: '重新核对并进入课程' })).toBeNull();
   });
 
   it('binds activation to the displayed revision and respects a newer current season on replay', async () => {

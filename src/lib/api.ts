@@ -1,5 +1,7 @@
 import { checkActive } from './browserSupport';
 
+export class AccountChangedError extends Error {}
+
 type ServiceStatus = { accounts: boolean; configured: boolean; model: string };
 let accountMode: boolean | undefined;
 
@@ -26,7 +28,7 @@ export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {})
       ...(owner === null ? {} : { headers: { 'x-expected-user-id': owner } }),
     });
     if (owner !== null && (csrf.status === 409 || csrf.status === 401)) {
-      throw Error('登录状态已变更，请重新登录原账号。本次未提交。');
+      throw new AccountChangedError('登录状态已变更，请重新登录原账号。本次未提交。');
     }
     if (!csrf.ok) throw new Error('无法核对会话，请重新登录或稍后重试');
     const payload = await csrf.json() as { token?: unknown };

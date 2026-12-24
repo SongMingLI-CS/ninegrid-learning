@@ -548,6 +548,11 @@ body:has(.modal-backdrop) { overflow: hidden; }
 .connection-state { display: flex; gap: 8px; align-items: center; }
 .connection-fields { padding-bottom: 6px; }
 .key-privacy, .settings-modal .key-privacy { font-size: 13px; color: var(--muted); margin-top: 12px; }
+.activation-issue {
+  margin-top: 16px; padding: 12px 14px; background: #fff5f3; border-inline-start: 3px solid var(--red);
+  border-radius: 8px; font-size: 15px; line-height: 1.6; overflow-wrap: anywhere;
+}
+.activation-issue + .modal-actions { margin-top: 12px; }
 .modal-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: flex-end; margin-top: 20px; }
 .modal-actions > span { flex-basis: 100%; color: var(--muted); font-size: 13px; }
 .modal-actions .text-button { border-color: var(--edge); padding: 10px 14px; }
