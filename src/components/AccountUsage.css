@@ -1,0 +1,13 @@
+.account-usage {
+  margin: 18px 0;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--surface-soft, #f4f6fb);
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
+.account-usage h3 { margin: 0 0 12px; font-size: 15px; }
+.account-usage h3 small { font-weight: 400; font-size: 12px; }
+.account-usage [role="status"] { font-size: 14px; }
+.account-usage [role="status"] p { margin: 4px 0; }
+.account-usage button { min-height: 44px; }

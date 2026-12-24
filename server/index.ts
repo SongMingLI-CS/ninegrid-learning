@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { createServer } from 'node:http';
 import { createApp } from './app';
 import { createPool, runMigrations } from './db';
+import { providerLimits } from './providerUsage';
 import { sessionCookieIsSecure } from './config';
 
 const port = Number(process.env.PORT ?? 8787);
@@ -19,9 +20,11 @@ async function start() {
   if (production && (!sessionSecret || sessionSecret.length < 32)) throw new Error('SESSION_SECRET must be at least 32 characters in production');
   const appOrigin = process.env.APP_ORIGIN?.trim();
   const secureCookie = sessionCookieIsSecure(production, appOrigin);
+  const limits = providerLimits(process.env);
   const pool = databaseUrl ? createPool(databaseUrl) : undefined;
   if (pool) await runMigrations(pool);
   const app = createApp({
+    providerLimits: limits,
     ...(process.env.DEEPSEEK_API_KEY ? { apiKey: process.env.DEEPSEEK_API_KEY } : {}),
     ...(process.env.YOUTUBE_API_KEY ? { youtubeApiKey: process.env.YOUTUBE_API_KEY } : {}),
     ...(pool && sessionSecret ? { auth: { pool, sessionSecret, secureCookie, appOrigin } } : {}),

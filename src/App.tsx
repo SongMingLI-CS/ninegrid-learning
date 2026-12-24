@@ -1,3 +1,5 @@
+import { requestGenerationBatch } from './lib/generationRequest';
+import { AccountUsage } from './components/AccountUsage';
 import { clearChallengeDrafts } from './lib/challengeDraft';
 import { checkActive, operationId as createOperationId, requestSignal } from './lib/browserSupport';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -382,6 +384,7 @@ function App() {
         }
         checkActive(signal);
         setConnection(status);
+        if (status.accounts) { setModel(status.model); setApiKey(''); }
         setAccountUser(user);
         setAuthLoaded(true);
       } catch {
@@ -976,37 +979,22 @@ function App() {
       };
       if (draft) recoverableDraft = draft;
       const headers = { 'Content-Type': 'application/json' };
-      const provider = { ...(!accountUser && apiKey ? { apiKey } : {}), model };
+      const provider = accountUser ? {} : { ...(apiKey ? { apiKey } : {}), model };
       if (!draft) throw new Error('生成草稿初始化失败');
       if (draft.finalCampaign && draft.status === 'awaiting-confirmation') {
         setBlueprint({ campaign: draft.finalCampaign, draft: draft.id && draft.revision ? { id: draft.id, revision: draft.revision } : undefined });
         setGenerationMessage('完整课程已从保存草稿恢复，等待你确认创建赛季。'); return;
       }
       let callsMade = 0;
-      const requestGeneration = async (path: string, body: unknown) => {
-        let lastError: Error | undefined;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          if (callsMade >= 40) throw new Error('已达到单轮最多 40 次模型调用上限；草稿可恢复，稍后继续未完成批次。');
-          callsMade++;
-          try {
-            ensureCurrent();
-            const response = await apiFetch(path, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
-            const payload = await response.json();
-            ensureCurrent();
-            if (response.ok) return payload;
-            const code = payload.code ?? 'PROVIDER_ERROR';
-            const error = Object.assign(new Error(payload.error ?? code), { code, status: response.status });
-            if (attempt === 0 && ['PROVIDER_RATE_LIMIT','PROVIDER_UNAVAILABLE','REQUEST_TIMEOUT'].includes(code)) { lastError = error; await new Promise<void>((resolve, reject) => { const timer = window.setTimeout(resolve, 800); controller.signal.addEventListener('abort', () => { window.clearTimeout(timer); reject(new DOMException('Aborted','AbortError')); }, { once: true }); }); continue; }
-            throw error;
-          } catch (error) {
-            if (error instanceof DOMException && error.name === 'AbortError') throw error;
-            const transient = error instanceof TypeError;
-            if (attempt === 0 && transient) { lastError = error instanceof Error ? error : new Error('网络连接中断'); continue; }
-            throw error;
-          }
-        }
-        throw lastError ?? new Error('模型调用失败');
-      };
+      const requestGeneration = (path: string, body: unknown) => requestGenerationBatch(async () => {
+        ensureCurrent();
+        if (callsMade >= 40) throw new Error('本轮已发出 40 次课程编排请求，请稍后继续未完成批次');
+        callsMade++;
+        return apiFetch(path, {
+          method: 'POST', headers: { ...headers, ...(accountUser ? { 'x-expected-user-id': accountUser.id } : {}) },
+          body: JSON.stringify(body), signal: controller.signal,
+        });
+      }, controller.signal, seconds => setGenerationMessage(`模型请求暂时受限。${seconds} 秒后重试一次，可随时取消。`));
       if (!draft.outline) {
         await persistServer({ status: 'generating', progress: { completedTasks: 0, totalTasks: 0 } });
         const payload = await requestGeneration('/api/generation/outline', { input, ...provider });
@@ -1019,7 +1007,7 @@ function App() {
       const totalBatches = outline.stages.reduce((sum, stage) => sum + Math.ceil(stage.mainline.length / 5) + stage.branches.reduce((branches, branch) => branches + Math.ceil(branch.tasks.length / 5), 0), 0);
       const completedTasks = () => Object.values(draft!.stages).flatMap(chains => Object.values(chains)).reduce((sum, tasks) => sum + tasks.length, 0);
       const completedBatches = () => Object.values(draft!.stages).flatMap(chains => Object.values(chains)).reduce((sum, tasks) => sum + Math.ceil(tasks.length / 5), 0);
-      if (totalBatches + 2 > 40) throw new Error('本课程需要超过 40 次模型调用；请缩小阶段或任务规模后重试。');
+      if (totalBatches + 2 > 40) throw new Error('本课程需要超过 40 次课程编排请求；请缩小阶段或任务规模后重试。');
       setGenerationMessage(`课程总纲已就绪 · ${completedBatches()}/${totalBatches} 批次，${completedTasks()}/${plannedTasks.length} 项任务已保存`);
       for (const plannedStage of outline.stages) {
         const chains = [{ id: `${plannedStage.id}-main`, title: plannedStage.title, tasks: plannedStage.mainline }, ...plannedStage.branches];
@@ -1029,7 +1017,7 @@ function App() {
             const existing = new Set((draft.stages[plannedStage.id]?.[chain.id] ?? []).map(task => task.id));
             const missing = chunk.filter(task => !existing.has(task.id));
             if (!missing.length) continue;
-            setGenerationMessage(`生成 ${plannedStage.title} / ${chain.title} · ${completedBatches()}/${totalBatches} 批次，${completedTasks()}/${plannedTasks.length} 项任务；最多 40 次调用。`);
+            setGenerationMessage(`生成 ${plannedStage.title} / ${chain.title} · ${completedBatches()}/${totalBatches} 批次，${completedTasks()}/${plannedTasks.length} 项任务；每轮最多 40 次编排请求。`);
             const batchKey = `${offset}-${missing.map(task => task.id).join('_')}`;
             const payload = await requestGeneration('/api/generation/stage', { input, outline, stageId: plannedStage.id, chainId: chain.id, taskIds: missing.map(task => task.id), ...provider });
             const tasks = payload.tasks as Campaign['stages'][number]['tasks'];
@@ -1750,7 +1738,7 @@ function App() {
       </div>
 
       {goalDialog}
-      {settingsOpen && <SettingsModal apiKey={apiKey} model={model} connection={connection} onApiKey={setApiKey} onModel={setModel} onClose={() => { setSettingsOpen(false); setApiKey(''); }} onApply={() => { setSettingsOpen(false); flash({ title: '连接设置已应用', body: '密钥仅保留在当前页面内存，刷新后需要重新输入。', tone: 'success' }); }}/ >}
+      {settingsOpen && <SettingsModal userId={accountUser?.id} apiKey={apiKey} model={model} connection={connection} onApiKey={setApiKey} onModel={setModel} onClose={() => { setSettingsOpen(false); setApiKey(''); }} onApply={() => { setSettingsOpen(false); flash({ title: '连接设置已应用', body: '密钥仅保留在当前页面内存，刷新后需要重新输入。', tone: 'success' }); }}/ >}
       {notification && <div className={`toast ${notification.tone ?? ''}`} role="status"><span className="toast-icon">{notification.tone === 'success' ? <CircleCheck size={16}/> : <Activity size={16}/>}</span><span><strong>{notification.title}</strong>{notification.body && <small>{notification.body}</small>}</span><button className="icon-button compact" onClick={() => setNotification(null)} aria-label="关闭通知"><X size={14}/></button></div>}
     </main>
   );
@@ -1805,7 +1793,9 @@ function GoalModal({ goal, level, days, minutes, reward, connection, model, busy
     <div className="form-columns"><label className="form-field"><span><b>05</b>每天预算 <small>分钟</small></span><input type="number" min={1} max={1440} step={5} value={minutes} onChange={event => onMinutes(Math.max(1, Math.min(1440, Number(event.target.value))))}/></label><label className="form-field"><span><b>06</b>最终交付成果 <small>可修改</small></span><input value={reward} maxLength={2000} onChange={event => onReward(event.target.value)} placeholder="描述你想独立完成的成果"/></label></div>
     <label className="form-field"><span><b>07</b>语言偏好</span><select value={language} onChange={event=>onLanguage(event.target.value as 'en'|'zh'|'mixed')}><option value="mixed">英文为主，中文辅助</option><option value="en">简单英文为主</option><option value="zh">中文为主</option></select></label></>}
     {preview && <div className="blueprint-preview"><div className="blueprint-summary"><span className="micro-label">{preview.source==='deepseek'?'AI 生成的课程蓝图':'离线 NumPy 示例'}</span><h3>{preview.title}</h3><p>{preview.goal}</p><p><strong>起点：</strong>{preview.level}</p><p><strong>最终作品：</strong>{preview.desiredArtifact??preview.ultimateReward}</p><p><strong>前置知识：</strong>{preview.prerequisites?.join('；')??'将按已知起点逐步补足，不默认高级基础。'}</p></div>{preview.stages.map((stage,index)=><section className="blueprint-stage" key={stage.id}><header><span>阶段 {String(index+1).padStart(2,'0')}</span><strong>{stage.title}</strong><small>{stage.tasks.reduce((sum,item)=>sum+item.minutes,0)} 分钟 · 主线 {stage.mainlineTaskIds?.length??stage.tasks.filter(item=>(item.track??'main')==='main').length} 项</small></header><p>{stage.description}</p><div className="blueprint-chain-list">{stage.chains?.map(chain=><div key={chain.id}><b>{chain.track==='main'?'主线':'支线'} · {chain.title}</b><span>{chain.taskIds.map(id=>stage.tasks.find(task=>task.id===id)?.title??id).join(' → ')}</span></div>)??stage.tasks.map(task=><div key={task.id}><b>{task.track==='branch'?'支线':'主线'} · {task.title}</b><span>{task.acceptance}</span></div>)}</div></section>)}<div className="blueprint-controls"><label>目标周期（天）<input type="number" min={1} max={365} value={days} onChange={event=>onDays(Math.max(1,Math.min(365,Number(event.target.value))))}/></label><label>每日预算（分钟）<input type="number" min={1} max={1440} value={minutes} onChange={event=>onMinutes(Math.max(1,Math.min(1440,Number(event.target.value))))}/></label><label>难度 / 当前基础<input value={level} onChange={event=>onLevel(event.target.value)}/></label><button onClick={onGenerate} disabled={busy || activating}>按调整后的预算重新生成</button></div><div className="blueprint-grid">{preview.nineGrid?.map(grid=><div key={grid.id}><strong>{grid.title}</strong><span>{grid.ability}</span><small>解锁：{grid.unlockTaskIds.map(id=>preview.stages.flatMap(stage=>stage.tasks).find(task=>task.id===id)?.title??id).join('、')}</small></div>)}</div><p className="source-provenance">生成状态：{preview.source==='deepseek'?'已收到并通过 Schema 校验的 AI 蓝图。':'离线预置 NumPy 示例，没有调用或模拟 DeepSeek。'}</p></div>}
-    <details className="model-connection"><summary><span><KeyRound size={14}/> DeepSeek 连接 <i>{connection.configured ? '· 本机服务已连接' : '· 也可在服务器 .env 配置'}</i></span><ChevronDown size={14}/></summary><div className="connection-fields"><label className="form-field"><span>模型</span><select value={model} onChange={event => onModel(event.target.value)}><option value="deepseek-flash">DeepSeek Flash · 高效部署</option><option value="deepseek-v4-flash">DeepSeek V4 Flash</option><option value="deepseek-v4-pro">DeepSeek V4 Pro</option></select></label><label className="form-field"><span>本次密钥 <small>离开页面即清除</small></span><input type="password" autoComplete="off" value={apiKey} onChange={event => onApiKey(event.target.value)} placeholder={connection.configured ? '已在本机 .env 配置，留空即可' : 'sk-… · 只发往官方 DeepSeek API'} /></label><p className="key-privacy"><ShieldCheck size={13}/> 密钥只在此页面内存中，并经本地服务端发送到 api.deepseek.com。不含在备份里。</p></div></details>
+    {connection.accounts ? <p className="key-privacy"><ShieldCheck size={14}/>{connection.configured
+      ? `账号使用服务器模型 ${connection.model}。每次生成或重试都会登记调用，已完成的批次将复用。`
+      : '服务器尚未配置模型。仍可使用预置课程。'}</p> : <details className="model-connection"><summary><span><KeyRound size={14}/> DeepSeek 连接 <i>{connection.configured ? '· 本机服务已连接' : '· 也可在服务器 .env 配置'}</i></span><ChevronDown size={14}/></summary><div className="connection-fields"><label className="form-field"><span>模型</span><select value={model} onChange={event => onModel(event.target.value)}><option value="deepseek-flash">DeepSeek Flash · 高效部署</option><option value="deepseek-v4-flash">DeepSeek V4 Flash</option><option value="deepseek-v4-pro">DeepSeek V4 Pro</option></select></label><label className="form-field"><span>本次密钥 <small>离开页面即清除</small></span><input type="password" autoComplete="off" value={apiKey} onChange={event => onApiKey(event.target.value)} placeholder={connection.configured ? '已在本机 .env 配置，留空即可' : 'sk-… · 只发往官方 DeepSeek API'} /></label><p className="key-privacy"><ShieldCheck size={13}/> 密钥只在此页面内存中，并经本地服务端发送到 api.deepseek.com。不含在备份里。</p></div></details>}
     <div className="method-callout"><Orbit size={16}/><span><strong>这条行动线会如何学习</strong><small>持续调查概念关系 → 关掉资料主动回忆 → 产出作品 → 按记忆情况安排复习。阶段梯度帮助开始和坚持，不以连续时长发奖。</small></span></div>
     {!preview && generationMessage && <p className="source-provenance" role="status" aria-live="polite">生成进度：{generationMessage}</p>}
     {preview?.seasonalCollectible&&<section className="season-collectible-preview"><span>本赛季限定红色收藏 · 预览</span><strong>{preview.seasonalCollectible.name}</strong><p>{preview.seasonalCollectible.story}</p><small>{preview.seasonalCollectible.appearance}</small><small>获得条件：完成“{preview.stages.at(-1)?.tasks.find(task=>task.id===preview.seasonalCollectible?.finalTaskId)?.title??preview.stages.at(-1)?.gateTaskIds?.[0]??'最终阶段验收'}”并通过 AI 核验；限定藏品每个学习目标仅领取一次，不可出售。</small></section>}
@@ -1813,8 +1803,22 @@ function GoalModal({ goal, level, days, minutes, reward, connection, model, busy
   </section></div>;
 }
 
-function SettingsModal({ apiKey, model, connection, onApiKey, onModel, onClose, onApply }: { apiKey: string; model: string; connection: Connection; onApiKey:(s:string)=>void; onModel:(s:string)=>void; onClose:()=>void; onApply:()=>void }) {
+function SettingsModal({ userId, apiKey, model, connection, onApiKey, onModel, onClose, onApply }: { userId?: string; apiKey: string; model: string; connection: Connection; onApiKey:(s:string)=>void; onModel:(s:string)=>void; onClose:()=>void; onApply:()=>void }) {
   const editor = useEditorFocus();
+  if (connection.accounts && userId) return <div className="modal-backdrop" role="presentation"
+    onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
+    <section ref={editor} onKeyDown={event => editorKeyDown(event, onClose)} className="settings-modal"
+      role="dialog" aria-modal="true" aria-labelledby="account-settings-title">
+      <div className="modal-topline"><span><KeyRound size={15}/> 连接设置</span>
+        <button className="icon-button" onClick={onClose} aria-label="关闭"><X size={18}/></button>
+      </div>
+      <h2 id="account-settings-title">学习引擎</h2>
+      <p>{connection.configured ? `服务器模型 · ${connection.model}` : '服务器尚未配置模型，仍可使用预置课程。'}</p>
+      <AccountUsage key={userId} userId={userId}/>
+      <p className="key-privacy">课程生成、答题评价和图片分析等调用共用账号额度。仅统计请求和已知用量，实际费用以服务商账单为准。</p>
+      <div className="modal-actions"><button className="modal-submit" type="button" onClick={onClose}>返回学习</button></div>
+    </section>
+  </div>;
   return <div className="modal-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}><section ref={editor} onKeyDown={event => editorKeyDown(event, onClose)} className="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title"><div className="modal-topline"><span><KeyRound size={15}/> 连接设置</span><button className="icon-button" onClick={onClose} aria-label="关闭"><X size={18}/></button></div><h2 id="settings-title">连接学习引擎</h2><p>使用官方 DeepSeek API 为本次行动生成任务和核对成果。也可在本机 <code>.env</code> 文件设置服务密钥。</p><div className="connection-state"><span className={`connection-dot ${connection.configured || apiKey ? 'online' : ''}`}/>{connection.configured ? `服务器已配置 · ${connection.model}` : apiKey ? '仅此会话有效 · 离开页面后清除' : '尚未连接 · 可先体验预置赛季'}</div><label className="form-field"><span>DeepSeek API Key</span><input type="password" value={apiKey} autoComplete="off" onChange={event => onApiKey(event.target.value)} placeholder={connection.configured ? '留空即使用本机已配置密钥' : '粘贴本次使用的密钥'}/></label><label className="form-field"><span>模型</span><select value={model} onChange={event => onModel(event.target.value)}><option value="deepseek-flash">DeepSeek Flash · 高效部署</option><option value="deepseek-v4-flash">DeepSeek V4 Flash</option><option value="deepseek-v4-pro">DeepSeek V4 Pro</option></select></label><p className="key-privacy"><ShieldCheck size={13}/> 密钥不存入 localStorage、备份文件或 Git。</p><div className="modal-actions"><button className="text-button" onClick={onClose}>返回任务大厅</button><button className="modal-submit" onClick={onApply}><Check size={15}/>应用设置</button></div></section></div>;
 }
 

@@ -15,6 +15,7 @@ import { createApp } from '../server/app';
 import { runMigrations } from '../server/db';
 import { verifyCompetingReviews, verifyReviewReceipts } from './verify-review-receipts';
 import { delayedChallengeReply, verifyChallengeRetries } from './verify-challenge-retries';
+import { verifyProviderHttp, verifyProviderUsage } from './verify-provider-usage';
 import { verifyTradeReceipts } from './verify-trade-receipts';
 import { learningStateSchema } from '../shared/schema';
 import { evidenceHash, persistEvaluation, taskEvidence } from '../server/archive';
@@ -441,12 +442,24 @@ try {
   await expiring.get('/api/wallet').expect(401);
   assert.equal((await a.get('/api/auth/me').expect(200)).body.user.id, userA.id);
   results.push('Expired and logged-out sessions cannot access archives; re-login rotates CSRF and logout clears the configured cookie without affecting another account');
+  await b.get('/api/ai/usage').set('x-expected-user-id', userA.id).expect(409);
+  const usage = await a.get('/api/ai/usage').set('x-expected-user-id', userA.id).expect(200);
+  assert.equal(usage.headers['cache-control'], 'no-store');
+  assert.equal(usage.body.period, 'UTC');
+  assert(usage.body.calls.some((row: { purpose: string }) => row.purpose === 'vision'));
+  assert(usage.body.calls.some((row: { purpose: string }) => row.purpose === 'challenge'));
+  assert(!JSON.stringify(usage.body).includes(userA.id));
+  console.log('Verifying model reservation and session boundaries');
+  await verifyProviderHttp(appPool!, NUMPY_DEMO_CAMPAIGN.stages[0].tasks[0]);
+  results.push('HTTP limits block a changed account, disabled provider and exhausted budget before dispatch. Only server-selected credentials and model reach the responder.');
+  await verifyProviderUsage(pool, appPool!);
+  results.push('Two API pools share account, service, concurrency, minute and UTC daily limits. Missing tokens stay unknown. One remaining slot admits only one of eight calls.');
   // Check values as well as counts. Compare stable, ordered snapshots without
   // putting answers, balances or individual receipts in the verification log.
   const counts = async (p: Pool) => {
     const tables = ['users', 'seasons', 'reward_ledger', 'review_receipts', 'trade_cancellations',
       'economy_operations', 'inventory_sales', 'attachments', 'challenge_runs', 'wallets',
-      'inventory_items', 'inventory_acquisitions'] as const;
+      'inventory_items', 'inventory_acquisitions', 'provider_attempts'] as const;
     const snapshot: Record<string, { rows: number; sha256: string }> = {};
     for (const table of tables) {
       const { rows } = await p.query<{ record: string }>(
@@ -461,7 +474,7 @@ try {
   await new Promise<void>(done => testServer!.close(() => done())); testServer = undefined;
   await appPool.end(); appPool = undefined;
   await pool.end(); await pg.stop(); await pg.start(); pool = observePool(new Pool({ connectionString: url('ninegrid_test') }));
-  assert.deepEqual(await counts(pool), before); results.push('native PostgreSQL restart preserves all 12 ordered table snapshots');
+  assert.deepEqual(await counts(pool), before); results.push('native PostgreSQL restart preserves all 13 ordered table snapshots');
   const dump = join(root, 'backup.dump');
   const attachmentBackup = join(root, 'backup-attachments');
   const attachmentRestore = join(root, 'restored-attachments');
@@ -476,7 +489,7 @@ try {
   assert.deepEqual(await counts(restored), before);
   const files = await restored.query('SELECT storage_key,sha256 FROM attachments');
   for (const file of files.rows) assert.equal(createHash('sha256').update(await readFile(join(attachmentRestore, file.storage_key))).digest('hex'), file.sha256);
-  await restored.end(); results.push('independent pg_dump/pg_restore preserves 12 table digests and each separately restored attachment SHA-256');
+  await restored.end(); results.push('independent pg_dump/pg_restore preserves 13 table digests and each separately restored attachment SHA-256');
   console.log(JSON.stringify({ database: 'native PostgreSQL', provider: 'mocked external AI', checks: results, artifacts: root }, null, 2));
   await writeFile(join(root, 'verification.json'), JSON.stringify({ checks: results, counts: before }, null, 2));
   if (process.argv.includes('--serve')) {

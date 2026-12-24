@@ -1,3 +1,5 @@
+import { createProviderUsage, type ProviderLimits } from './providerUsage';
+import { requestProvider } from './providerClient';
 import { claimChallenge, settleChallenge } from './challengeEvaluation';
 import { resolve } from 'node:path';
 import express, { type Request, type Response } from 'express';
@@ -25,7 +27,6 @@ import { assembleCourse, campaignWithFreshIds, grantDeterministicRewards, valida
 
 const ENDPOINT = 'https://api.deepseek.com/chat/completions';
 const BODY_LIMIT = '10mb';
-const MAX_UPSTREAM_BYTES = 1_000_000;
 const MAX_EVIDENCE_LENGTH = 20_000;
 const REQUEST_TIMEOUT_MS = 180_000;
 const MAX_TOKENS = 8_192;
@@ -33,8 +34,12 @@ const MAX_CONTEXT_LENGTH = 100_000;
 const RATE_WINDOW_MS = 60_000;
 const RATE_LIMIT = 20;
 
-type Options = { apiKey?: string; model?: string; fetchImpl?: typeof fetch; youtubeApiKey?: string; youtubeFetchImpl?: typeof fetch; auth?: { pool: Pool; sessionSecret: string; secureCookie: boolean; appOrigin?: string } };
+type Options = { providerLimits?: ProviderLimits; apiKey?: string; model?: string; fetchImpl?: typeof fetch; youtubeApiKey?: string; youtubeFetchImpl?: typeof fetch; auth?: { pool: Pool; sessionSecret: string; secureCookie: boolean; appOrigin?: string } };
 type ErrorCode =
+  | 'AI_DISABLED'
+  | 'AI_DAILY_LIMIT'
+  | 'AI_CONCURRENCY_LIMIT'
+  | 'AI_ACCOUNTING_UNAVAILABLE'
   | 'API_KEY_MISSING'
   | 'INVALID_REQUEST'
   | 'INVALID_AI_OUTPUT'
@@ -122,6 +127,7 @@ export function createApp(options: Options = {}) {
   const fetchImpl = options.fetchImpl ?? fetch;
   const configuredKey = options.apiKey ?? process.env.DEEPSEEK_API_KEY;
   const configuredModel = options.model ?? process.env.DEEPSEEK_MODEL ?? 'deepseek-flash';
+  const meter = options.auth ? createProviderUsage(options.auth.pool, options.providerLimits ?? {}) : undefined;
   const limits = new Map<string, { count: number; resetAt: number }>();
   const resourceLimits = new Map<string, { count: number; resetAt: number }>();
 
@@ -169,7 +175,12 @@ export function createApp(options: Options = {}) {
   if (options.auth) app.use('/api', requireAuthenticated);
   if (options.auth) mountArchiveRoutes(app, { pool: options.auth.pool });
   if (options.auth) mountGenerationDraftRoutes(app, { pool: options.auth.pool });
-  if (options.auth) mountAttachmentRoutes(app, { pool: options.auth.pool, apiKey: configuredKey, fetchImpl });
+  if (options.auth) mountAttachmentRoutes(app, { pool: options.auth.pool, apiKey: configuredKey, fetchImpl, meter });
+  if (meter) app.get('/api/ai/usage', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try { res.json(await meter.today(req.session.userId!)); }
+    catch { sendError(res, 503, 'AI_ACCOUNTING_UNAVAILABLE'); }
+  });
 
   app.post('/api/resources/youtube', async (req, res) => {
     if (options.auth) {
@@ -197,17 +208,19 @@ export function createApp(options: Options = {}) {
     deferredFailure?: { status?: number; code?: ErrorCode };
   }): Promise<unknown | undefined> => {
     const fail=(status:number,code:ErrorCode)=>{if(args.deferredFailure){args.deferredFailure.status=status;args.deferredFailure.code=code;}else sendError(args.res,status,code);};
-    const now = Date.now();
-    const clientId = options.auth ? `user:${args.req.session.userId ?? 'unknown'}` : args.req.ip ?? args.req.socket.remoteAddress ?? 'unknown';
-    const current = limits.get(clientId);
-    if (current && now < current.resetAt && current.count >= RATE_LIMIT) {
-      args.res.setHeader('Retry-After', Math.ceil((current.resetAt - now) / 1000));
-      fail(429, 'RATE_LIMITED');
-      return undefined;
+    if (!meter) {
+      const now = Date.now();
+      const clientId = args.req.ip ?? args.req.socket.remoteAddress ?? 'unknown';
+      const current = limits.get(clientId);
+      if (current && now < current.resetAt && current.count >= RATE_LIMIT) {
+        args.res.setHeader('Retry-After', Math.ceil((current.resetAt - now) / 1000));
+        fail(429, 'RATE_LIMITED');
+        return undefined;
+      }
+      limits.set(clientId, !current || now >= current.resetAt
+        ? { count: 1, resetAt: now + RATE_WINDOW_MS }
+        : { ...current, count: current.count + 1 });
     }
-    limits.set(clientId, !current || now >= current.resetAt
-      ? { count: 1, resetAt: now + RATE_WINDOW_MS }
-      : { ...current, count: current.count + 1 });
 
     const abortController = new AbortController();
     let clientDisconnected = false;
@@ -217,7 +230,10 @@ export function createApp(options: Options = {}) {
     args.res.once('close', abortForClosedResponse);
     const timeout = setTimeout(() => abortController.abort(), REQUEST_TIMEOUT_MS);
     try {
-      const upstream = await fetchImpl(ENDPOINT, {
+      const upstream = await requestProvider(meter, {
+        userId: args.req.session?.userId ?? '', route: args.req.route.path, model: args.model,
+        maxTokens: MAX_TOKENS, timeoutMs: REQUEST_TIMEOUT_MS,
+      }, abortController.signal, () => fetchImpl(ENDPOINT, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${args.key}`,
@@ -237,40 +253,13 @@ export function createApp(options: Options = {}) {
         }),
         signal: abortController.signal,
         redirect: 'error',
-      });
+      }));
       if (!upstream.ok) {
-        if (upstream.status === 401 || upstream.status === 403) fail(502, 'PROVIDER_AUTH');
-        else if (upstream.status === 429) fail(429, 'PROVIDER_RATE_LIMIT');
-        else if (upstream.status >= 500) fail(502, 'PROVIDER_UNAVAILABLE');
-        else fail(502, 'PROVIDER_ERROR');
+        if (upstream.retryAfter) args.res.setHeader('Retry-After', upstream.retryAfter);
+        fail(upstream.status, upstream.code);
         return undefined;
       }
-      const reader = upstream.body?.getReader();
-      if (!reader) {
-        fail(502, 'INVALID_AI_OUTPUT');
-        return undefined;
-      }
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > MAX_UPSTREAM_BYTES) {
-          await reader.cancel();
-          fail(502, 'INVALID_AI_OUTPUT');
-          return undefined;
-        }
-        chunks.push(value);
-      }
-      const text = new TextDecoder().decode(Buffer.concat(chunks));
-      let envelope: { choices?: Array<{ finish_reason?: string; message?: { content?: unknown } }> };
-      try {
-        envelope = JSON.parse(text) as typeof envelope;
-      } catch {
-        fail(502, 'INVALID_AI_OUTPUT');
-        return undefined;
-      }
+      const { envelope } = upstream;
       const choice = envelope.choices?.[0];
       if (!choice || choice.finish_reason !== 'stop') {
         fail(502, choice?.finish_reason === 'length' ? 'PROVIDER_OUTPUT_TRUNCATED' : 'INVALID_AI_OUTPUT');
@@ -308,8 +297,8 @@ export function createApp(options: Options = {}) {
       if(deferredFailure){deferredFailure.status=503;deferredFailure.code='API_KEY_MISSING';}else sendError(res, 503, 'API_KEY_MISSING');
       return undefined;
     }
-    const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : configuredModel;
-    if (model.length > 100 || /[\r\n]/.test(model)) {
+    const model = !options.auth && typeof body.model === 'string' && body.model.trim() ? body.model.trim() : configuredModel;
+    if (!model.trim() || model.length > 100 || /[\r\n]/.test(model)) {
       sendError(res, 400, 'INVALID_REQUEST');
       return undefined;
     }
