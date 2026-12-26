@@ -4,6 +4,10 @@
 
 界面使用浅色底、分阶段的课程目录和独立的任务详情。九格记录通过验收的学习成果，收藏与交易放在单独的页面。
 
+## 本地盲评与费用核对
+
+运行 `npm run build:review` 后打开 `dist-review/index.html`。可独立填写合成样本评审、裁定分歧、导入已有模型记录，并逐笔核对用量、独立账单和费率。工具离线运行，不发起计费请求。详见[使用说明](docs/local-review.md)。
+
 ## 方法设计
 
 - 白月光学习法：把“背完概念”换成追踪来源、关联和下一条线索。参照 [baiyueguang-learning-skill](https://github.com/zhiliscope/baiyueguang-learning-skill)。

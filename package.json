@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "concurrently -k -n api,web \"tsx watch server/index.ts\" \"vite --host 127.0.0.1\"",
     "build": "tsc --noEmit && vite build",
+    "build:review": "tsc -p scripts/review-lab/tsconfig.json && node scripts/review-lab/build.mjs",
     "start": "tsx server/index.ts",
     "db:migrate": "tsx server/migrate.ts",
     "test": "vitest run",

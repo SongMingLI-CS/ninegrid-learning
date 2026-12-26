@@ -34,6 +34,7 @@ jobs:
       - name: Build and typecheck the PostgreSQL harness
         run: |
           npm run build
+          npm run build:review
           npm run typecheck:postgres
       - name: Validate Compose without real credentials
         env:
