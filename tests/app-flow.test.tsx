@@ -26,6 +26,44 @@ describe('NumPy learning flow in the interface', () => {
   });
   afterEach(() => { cleanup(); setStorageScope(); vi.unstubAllGlobals(); });
 
+  it('switches stage and route previews in sync with the active row without starting a task', async () => {
+    render(<App/>);
+    await screen.findByText('访客 · 本机模式');
+    fireEvent.click(within(screen.getByRole('navigation', { name: '主导航' })).getByRole('button', { name: '课程总览' }));
+    const before = JSON.stringify(localStorage);
+    const stage = screen.getByRole('combobox', { name:'切换课程阶段' });
+    const route = screen.getByRole('combobox', { name:'切换任务路线' });
+    const second = NUMPY_DEMO_CAMPAIGN.stages[1];
+    const branch = second.chains!.find(c => c.track === 'branch')!;
+    fireEvent.change(stage, { target:{ value:second.id } });
+    expect(document.querySelector('.mission-active.mission-locked')?.getAttribute('data-task-id')).toBe(second.mainlineTaskIds![0]);
+    fireEvent.change(route, { target:{ value:branch.id } });
+    expect(document.querySelector('.mission-active')?.getAttribute('data-task-id')).toBe(branch.taskIds[0]);
+    expect(document.querySelector('.detail-title')?.textContent).toBe(second.tasks.find(t => t.id === branch.taskIds[0])?.title);
+    expect((screen.getByLabelText('行动记录与撤离证据') as HTMLTextAreaElement).disabled).toBe(true);
+    expect(document.querySelector('.lesson-workspace')).toBeNull();
+    expect(JSON.stringify(localStorage)).toBe(before);
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('/lesson'))).toBe(false);
+  });
+
+  it('keeps the selected desktop route, keyboard focus, and preview in agreement', async () => {
+    render(<App/>);
+    await screen.findByText('访客 · 本机模式');
+    fireEvent.click(within(screen.getByRole('navigation', { name: '主导航' })).getByRole('button', { name: '课程总览' }));
+    const tabs = screen.getAllByRole('tab');
+    const preview = () => document.querySelector('.mission-active strong')?.textContent;
+    const original = preview();
+    fireEvent.click(tabs[1]);
+    expect(preview()).toBeTruthy();
+    expect(preview()).not.toBe(original);
+    expect(document.querySelector('.detail-title')?.textContent).toBe(preview());
+    fireEvent.keyDown(tabs[1],{ key:'ArrowLeft' });
+    expect(tabs[0].getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(tabs[0]);
+    expect(preview()).toBe(original);
+    expect(document.querySelector('.lesson-workspace')).toBeNull();
+  });
+
   it('locates a matching task without opening a lesson, saving progress or losing a draft', async () => {
     render(<App/>);
     await screen.findByText('访客 · 本机模式');

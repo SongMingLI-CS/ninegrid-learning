@@ -110,7 +110,7 @@ function localArchiveCandidates(state: LearningState): LearningState[] {
 function App() {
   const [loaded] = useState(() => loadStateSafely());
   const [state, setState] = useState<LearningState>(() => loaded.isNew ? switchCampaign(loaded.state, NUMPY_DEMO_CAMPAIGN) : loaded.state);
-  const [selectedStage, setSelectedStage] = useState(0);
+  const [showStageInfo, setShowStageInfo] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState(loaded.state.lastTaskId ?? state.campaign.stages[0]?.tasks[0]?.id ?? '');
   const [tab, setTab] = useState<Tab>(() => pathTab(window.location.pathname) ?? 'missions');
   const [goalOpen, setGoalOpen] = useState(false);
@@ -163,7 +163,6 @@ function App() {
   const [hintLevels, setHintLevels] = useState<Record<string, number>>({});
   const [lessonError, setLessonError] = useState('');
   const [adaptation, setAdaptation] = useState<{recommendation:string;reason:string;nextTaskId:string;minutes:number}|null>(null);
-  const [selectedChainId, setSelectedChainId] = useState('');
   const [gridDrafts, setGridDrafts] = useState<Record<string, string>>({});
   const activeRequest = useRef<AbortController | null>(null);
   const archiveRequest = useRef<AbortController | null>(null);
@@ -208,13 +207,17 @@ function App() {
     : Object.values(state.inventory ?? {});
   const inventoryBalance = accountUser ? serverWallet : state.wallet?.balance ?? 0;
   const rewardHistory = accountUser ? serverLedger.map(entry => ({ id: entry.id, taskId: entry.task_id, reward: { coins: entry.reward.coins ?? 0, items: entry.reward.items ?? [] } })) : state.rewardLedger ?? [];
-  const currentStage = campaign.stages[selectedStage] ?? campaign.stages[0];
+  // The row, route and stage reflect one selection, including after a restore.
+  const selectedStage = Math.max(0, campaign.stages.findIndex(stage => stage.tasks.some(item => item.id === task?.id)));
+  const currentStage = campaign.stages[selectedStage];
   const allTasks = campaign.stages.flatMap(stage => stage.tasks);
   const doneMissions = allTasks.filter(item => state.progress[item.id]?.status === 'completed').length;
   const stageCount = campaign.stages.length;
   const completion = allTasks.length ? Math.round(doneMissions / allTasks.length * 100) : 0;
-  const activeChainId = currentStage?.chains?.some(chain => chain.id === selectedChainId) ? selectedChainId : currentStage?.chains?.find(chain => chain.track === 'main')?.id;
-  const visibleStageTasks = currentStage?.chains?.length && activeChainId ? currentStage.tasks.filter(item => (currentStage.chains?.find(chain => chain.id === activeChainId)?.taskIds ?? []).includes(item.id)) : currentStage?.tasks ?? [];
+  const activeChain = currentStage?.chains?.find(chain => chain.taskIds.includes(task?.id ?? ''))
+    ?? currentStage?.chains?.find(chain => chain.track === 'main');
+  const activeChainId = activeChain?.id;
+  const visibleStageTasks = activeChain ? currentStage.tasks.filter(item => activeChain.taskIds.includes(item.id)) : currentStage?.tasks ?? [];
   const cards = useMemo(() => orderedReviews(state.reviews), [state.reviews]);
   const now = Date.now();
   const dueReview = cards.filter(card => Date.parse(card.dueAt) <= now);
@@ -243,10 +246,38 @@ function App() {
   const recommendationTasks = readyTasks.filter(item => !state.knownTasks?.[item.id]);
   const nextMission = recommendationTasks.find(item => (item.track ?? 'main') === 'main') ?? recommendationTasks[0];
 
+  function isStageOpen(index: number) {
+    const previous = campaign.stages[index - 1];
+    if (!previous) return true;
+    const gates = previous.gateTaskIds ?? previous.mainlineTaskIds ??
+      previous.tasks.filter(item => (item.track ?? 'main') === 'main').map(item => item.id);
+    return gates.every(id => state.progress[id]?.status === 'completed');
+  }
+
+  function previewRoute(index: number, chainId?: string) {
+    const stage = campaign.stages[index];
+    if (!stage) return;
+    const chain = stage.chains?.find(item => item.id === chainId)
+      ?? stage.chains?.find(item => item.track === 'main');
+    const tasks = chain ? stage.tasks.filter(item => chain.taskIds.includes(item.id)) : stage.tasks;
+    const remaining = tasks.filter(item => state.progress[item.id]?.status !== 'completed');
+    const target = remaining.find(item => isTaskUnlocked(campaign, state.progress, item.id)) ?? remaining[0] ?? tasks[0];
+    if (!target) return;
+    // Previewing a route must not activate a lesson or write to an archive.
+    setSelectedTaskId(target.id);
+    setLocationRequest(null);
+    setShowStageInfo(false);
+    setDiagnosticMode(false);
+    setAdaptation(null);
+    if (!remaining.length) setHideCompletedTasks(false);
+    if (index !== selectedStage && !isStageOpen(index)) {
+      flash({ title: '后续阶段预览', body: '仅预览蓝图，不会改变任何任务状态。通关只需要本阶段主线验收。', tone: 'warning' });
+    }
+  }
+
   const locateTask = (location: TaskLocation) => {
     setSearchOpen(false);
-    setSelectedStage(location.stageIndex);
-    setSelectedChainId(location.chainId);
+    setShowStageInfo(false);
     setSelectedTaskId(location.taskId);
     if (state.progress[location.taskId]?.status === 'completed') setHideCompletedTasks(false);
     setLocationRequest(location);
@@ -256,7 +287,7 @@ function App() {
   };
 
   useEffect(() => {
-    if (tab !== 'missions') return;
+    if (!authLoaded || tab !== 'missions') return;
     // Let the browser finish restoring the scroll position after closing the dialog.
     let frame: number;
     const place = () => {
@@ -269,16 +300,23 @@ function App() {
         setLocationRequest(null);
         return;
       }
-      const listBounds = list.getBoundingClientRect(); const taskBounds = active.getBoundingClientRect();
-      if (taskBounds.top < listBounds.top) list.scrollBy({ top: taskBounds.top - listBounds.top - 8, behavior: 'smooth' });
-      else if (taskBounds.bottom > listBounds.bottom) list.scrollBy({ top: taskBounds.bottom - listBounds.bottom + 8, behavior: 'smooth' });
+      const listBounds = list.getBoundingClientRect();
+      const taskBounds = active.getBoundingClientRect();
+      const bottom = Math.min(listBounds.bottom, window.innerHeight);
+      const room = bottom - listBounds.top;
+      // Reveal the current task inside the list, keeping the course header in place.
+      if (taskBounds.top < listBounds.top || taskBounds.bottom > bottom) {
+        const previous = active.previousElementSibling?.getBoundingClientRect();
+        const top = previous && room >= taskBounds.bottom - previous.top + 10 ? previous.top : taskBounds.top;
+        list.scrollTop += top - listBounds.top - 5;
+      }
     };
     frame = requestAnimationFrame(() => {
       if (locationRequest) frame = requestAnimationFrame(place);
       else place();
     });
     return () => cancelAnimationFrame(frame);
-  }, [tab, selectedTaskId, selectedStage, activeChainId, locationRequest]);
+  }, [tab, authLoaded, scopedUserId, campaign.id, selectedTaskId, selectedStage, activeChainId, locationRequest, hideCompletedTasks]);
 
   const saveGuestResult = (next: LearningState) => {
     if (loaded.warning && !allowOverwrite) throw new Error('原存档无法读取。请先导出旧存档，并确认允许使用新存档。');
@@ -378,7 +416,6 @@ function App() {
     currentState.current = result.state;
     setState(result.state);
     setSelectedTaskId(result.state.lastTaskId ?? result.state.campaign.stages[0]?.tasks[0]?.id ?? '');
-    setSelectedStage(0);
     setSaveError(draftBlocked ? '本机草稿暂时无法核对，原记录已保留。当前只读，请恢复浏览器存储后重新核对。'
       : result.status === 'conflict' ? '服务器版本已变化，本机草稿已保留。请导出草稿或明确选择服务器版本。' : '');
     setSyncStatus(result.status);
@@ -780,7 +817,6 @@ function App() {
     resetReview(activeReview);
   };
 
-  useEffect(() => { const index = campaign.stages.findIndex(stage => stage.tasks.some(item => item.id === selectedTaskId)); if (index >= 0) setSelectedStage(index); }, [campaign.id, selectedTaskId]);
   useEffect(() => {
     if (!authLoaded || connection.accounts || state.schedules?.[localDate]) return;
     const schedule = buildDailySchedule(campaign, state.progress, state.reviews, localDate, scheduleAdjustment);
@@ -871,8 +907,8 @@ function App() {
         }
         seasonSelectionRevisionRef.current = Number(payload.selectionRevision ?? seasonSelectionRevisionRef.current); setSeasonSelectionRevision(seasonSelectionRevisionRef.current); setCurrentSeasonId(season.id);
         serverArchive.current = { id: season.id, revision: season.revision, userId: accountUser.id, confirmed: season.state, lifecycleStatus: 'active' }; serverHydrated.current = true; setSyncStatus('saved');
-        setServerSeasons(previous => [season, ...previous.filter(item => item.id !== season.id)]); setState(season.state); setSelectedStage(0); setSelectedTaskId(season.state.campaign.stages[0].tasks[0].id);
-        setGoalOpen(false); setSettingsOpen(false); setBlueprint(null); setGenerationDraft(null); setSavedGenerationDrafts(previous => previous.filter(item => item.id !== target?.id)); setStartedAt(null); setSeconds(0); setTab('missions'); setSelectedChainId('');
+        setServerSeasons(previous => [season, ...previous.filter(item => item.id !== season.id)]); setState(season.state); setSelectedTaskId(season.state.campaign.stages[0].tasks[0].id);
+        setGoalOpen(false); setSettingsOpen(false); setBlueprint(null); setGenerationDraft(null); setSavedGenerationDrafts(previous => previous.filter(item => item.id !== target?.id)); setStartedAt(null); setSeconds(0); setTab('missions');
         flash({ title: '独立学习赛季已部署', body: `${season.state.campaign.title} 已保存到你的服务器档案。`, tone: 'success' });
       } catch (error) {
         if (!scope?.signal.aborted && scope === archiveRequest.current)
@@ -883,7 +919,7 @@ function App() {
     }
     if (target) return;
     const next = switchCampaign(state, pendingCampaign);
-    update(next); try { localStorage.removeItem('ninegrid.curriculum-draft.v4.guest'); } catch { /* The confirmed course remains active even if cleanup is unavailable. */ } setGenerationDraft(null); setSelectedStage(0); setSelectedTaskId(pendingCampaign.stages[0].tasks[0].id); setGoalOpen(false); setSettingsOpen(false); setBlueprint(null); setStartedAt(null); setSeconds(0); setTab('missions'); setSelectedChainId('');
+    update(next); try { localStorage.removeItem('ninegrid.curriculum-draft.v4.guest'); } catch { /* The confirmed course remains active even if cleanup is unavailable. */ } setGenerationDraft(null); setSelectedTaskId(pendingCampaign.stages[0].tasks[0].id); setGoalOpen(false); setSettingsOpen(false); setBlueprint(null); setStartedAt(null); setSeconds(0); setTab('missions');
     flash({ title: '蓝图已确认 · 新赛季部署', body: `${pendingCampaign.stages.length} 个阶段；旧目标和进度已归档保存。`, tone: 'success' });
   };
 
@@ -951,7 +987,7 @@ function App() {
         setServerSeasons(payload.seasons); const season = payload.seasons[0];
       serverArchive.current = { id: season.id, revision: season.revision, userId: accountUser!.id, confirmed: season.state, lifecycleStatus: 'active' }; serverHydrated.current = true; setCurrentSeasonId(season.id); setSyncStatus('saved');
       setState(season.state); setSelectedTaskId(season.state.lastTaskId ?? season.state.campaign.stages[0]?.tasks[0]?.id ?? '');
-      setSelectedStage(0); setLegacyImportPending(null); setSaveError(''); setScopedUserId(accountUser!.id);
+      setLegacyImportPending(null); setSaveError(''); setScopedUserId(accountUser!.id);
       void refreshServerRewards();
       flash({ title: result.duplicate ? '旧档案已迁移过' : '旧档案迁移并核对完成', body: `${payload.seasons.length} 个赛季已在服务器恢复；历史成果保留为自行完成，旧币、道具及 AI 标记未被采信。浏览器原档案仍保留。`, tone: 'success' });
     } catch (error) { setSaveError(`旧档迁移未完成，原档案仍保留：${error instanceof Error ? error.message : '请重试'}`); }
@@ -965,7 +1001,7 @@ function App() {
       const season = payload.season as { id: string; revision: number; title: string; state: LearningState };
       seasonSelectionRevisionRef.current = Number(payload.selectionRevision ?? seasonSelectionRevisionRef.current); setSeasonSelectionRevision(seasonSelectionRevisionRef.current); setCurrentSeasonId(season.id);
       serverArchive.current = { id: season.id, revision: season.revision, userId: accountUser.id, confirmed: season.state, lifecycleStatus: 'active' }; serverHydrated.current = true; setSyncStatus('saved');
-      setServerSeasons([season]); setState(season.state); setSelectedTaskId(season.state.campaign.stages[0].tasks[0].id); setSelectedStage(0);
+      setServerSeasons([season]); setState(season.state); setSelectedTaskId(season.state.campaign.stages[0].tasks[0].id);
       setLegacyImportPending(null); setSaveError(''); setScopedUserId(accountUser.id); void refreshServerRewards();
     } catch (error) { setSaveError(`新赛季未创建，旧档案仍保留：${error instanceof Error ? error.message : '请求失败'}`); }
   };
@@ -1358,7 +1394,7 @@ function App() {
     if (accountUser) { setSaveError('登录模式下不能用本机备份覆盖服务器赛季。'); return; }
     const file = event.target.files?.[0]; if (!file) return;
     try {
-      const restored = importState(await file.text()); update(restored); setAllowOverwrite(true); setSaveError(''); setSelectedStage(0); setSelectedTaskId(restored.lastTaskId ?? restored.campaign.stages[0]?.tasks[0]?.id ?? '');
+      const restored = importState(await file.text()); update(restored); setAllowOverwrite(true); setSaveError(''); setSelectedTaskId(restored.lastTaskId ?? restored.campaign.stages[0]?.tasks[0]?.id ?? '');
       flash({ title: '行动记录已安全还原', body: '所有字段已经过结构和依赖关系校验。', tone: 'success' });
     } catch (error) { flash({ title: '备份文件无法读取', body: error instanceof Error ? error.message : '文件结构无效。', tone: 'warning' }); }
     finally { event.target.value = ''; }
@@ -1456,7 +1492,7 @@ function App() {
     const candidate = state.history?.find(item => item.campaign.id === id)?.campaign;
     if (!candidate) return;
     const next = switchCampaign(state, candidate); update(next);
-    setSelectedTaskId(next.lastTaskId ?? next.campaign.stages[0]?.tasks[0]?.id ?? ''); setTab('missions'); setSelectedChainId(''); setSeconds(0); setStartedAt(null);
+    setSelectedTaskId(next.lastTaskId ?? next.campaign.stages[0]?.tasks[0]?.id ?? ''); setTab('missions'); setSeconds(0); setStartedAt(null);
     flash({ title: '已切换学习目标', body: `${next.campaign.title} 的阶段、成果与复习存档已恢复。`, tone: 'success' });
   };
 
@@ -1465,7 +1501,8 @@ function App() {
     && isTaskUnlocked(campaign, state.progress, task.id);
   const stageMainline = currentStage?.mainlineTaskIds ?? currentStage?.tasks.filter(item => (item.track ?? 'main') === 'main').map(item => item.id) ?? [];
   const stageProgress = stageMainline.filter(id => state.progress[id]?.status === 'completed').length;
-  const renderedStageTasks = hideCompletedTasks ? visibleStageTasks.filter(item => state.progress[item.id]?.status !== 'completed') : visibleStageTasks;
+  const renderedStageTasks = visibleStageTasks.map((item,index) => ({ item, number:index + 1 }))
+    .filter(({ item }) => !hideCompletedTasks || state.progress[item.id]?.status !== 'completed');
 
   useEffect(() => {
     const syncRoute = () => setTab(pathTab(window.location.pathname) ?? 'missions');
@@ -1713,10 +1750,10 @@ function App() {
             <div className="rail-head"><h2>课程阶段 <span>{stageCount}</span></h2><button className="icon-button compact" onClick={openGoal} aria-label="新建行动线"><Plus size={16}/></button></div>
             <div className="stage-list">
               {campaign.stages.map((stage, stageIndex) => {
-                const unlocked = stageIndex === 0 || (campaign.stages[stageIndex - 1].gateTaskIds ?? campaign.stages[stageIndex - 1].mainlineTaskIds ?? campaign.stages[stageIndex - 1].tasks.filter(item => (item.track ?? 'main') === 'main').map(item => item.id)).every(id => state.progress[id]?.status === 'completed');
+                const unlocked = isStageOpen(stageIndex);
                 const mainline = stage.mainlineTaskIds ?? stage.tasks.filter(item => (item.track ?? 'main') === 'main').map(item => item.id);
                 const completed = mainline.filter(id => state.progress[id]?.status === 'completed').length;
-                return <button key={stage.id} aria-pressed={selectedStage === stageIndex} className={`stage-card ${selectedStage === stageIndex ? 'stage-selected' : ''} ${!unlocked ? 'stage-locked' : ''}`} onClick={() => { setSelectedStage(stageIndex); setSelectedChainId(stage.chains?.find(chain => chain.track === 'main')?.id ?? ''); setSelectedTaskId(stage.tasks.find(item => isTaskUnlocked(campaign, state.progress, item.id) && state.progress[item.id]?.status !== 'completed')?.id ?? stage.tasks[0].id); if (!unlocked) flash({ title: '后续阶段预览', body: '仅预览蓝图，不会改变任何任务状态。通关只需要本阶段主线验收。', tone: 'warning' }); }}>
+                return <button key={stage.id} aria-pressed={selectedStage === stageIndex} className={`stage-card ${selectedStage === stageIndex ? 'stage-selected' : ''} ${!unlocked ? 'stage-locked' : ''}`} onClick={() => previewRoute(stageIndex)}>
                   <span className="stage-number">{String(stageIndex + 1).padStart(2, '0')}</span>
                   <span className="stage-information">
                     <strong>{stage.title}</strong>
@@ -1736,41 +1773,84 @@ function App() {
 
           <section className="mission-board" aria-label="阶段任务列表">
             <div className="board-header">
-              <span className="micro-label">第 {selectedStage + 1} 阶段</span>
-              <h2>{currentStage.title}</h2>
+              <div className="stage-heading">
+                <span className="micro-label">第 {selectedStage + 1} 阶段</span>
+                <h2>{currentStage.title}</h2>
+              </div>
+              <label className="stage-picker course-picker">
+                <select aria-label="切换课程阶段" value={currentStage.id}
+                  onChange={event => previewRoute(campaign.stages.findIndex(stage => stage.id === event.target.value))}>
+                  {campaign.stages.map((stage,index) =>
+                    <option key={stage.id} value={stage.id}>{index + 1} · {stage.title}{isStageOpen(index) ? '' : '（待解锁）'}</option>)}
+                </select>
+                <ChevronDown size={16} aria-hidden="true"/>
+              </label>
+              <button type="button" className="stage-toggle" aria-label="阶段说明与通关要求" aria-expanded={showStageInfo}
+                aria-controls="stage-description" onClick={() => setShowStageInfo(value => !value)}>
+                <CircleHelp size={16}/>说明
+              </button>
               <small>主线 {stageProgress}/{stageMainline.length} 项完成 · 全部 {currentStage.tasks.length} 项 · 支线自愿</small>
-              <details>
-                <summary>阶段说明与通关要求</summary>
+              <div id="stage-description" hidden={!showStageInfo}>
+                <h3>{currentStage.title}</h3>
                 <p>{currentStage.description}</p>
                 <p>阶段通关需完成本阶段全部 {stageMainline.length} 项主线任务，支线不计入门槛。</p>
-              </details>
+                <div className="compact-goals">
+                  <h3>课程目标与基础</h3>
+                  <p>{campaign.days} 天 · 每天 {campaign.dailyMinutes} 分钟 · {campaign.subtitle}</p>
+                  <strong>学习目标</strong><p>{campaign.goal}</p>
+                  <strong>当前基础</strong><p>{campaign.level}</p>
+                  <p>学习等级 {Math.floor(stats.xp / 1000) + 1} · {stats.xp.toLocaleString()} XP</p>
+                </div>
+              </div>
             </div>
             {currentStage.chains && <div className="chain-tabs" role="tablist" aria-label="选择主线或支线">
-              {currentStage.chains.map(chain => {
+              {currentStage.chains.map((chain, index, chains) => {
                 const track = chain.track === 'main' ? '主线' : '支线';
                 const completed = chain.taskIds.filter(id => state.progress[id]?.status === 'completed').length;
                 return <button type="button" role="tab" aria-selected={activeChainId === chain.id} key={chain.id}
                   aria-label={track + ' · ' + chain.title + ' ' + completed + '/' + chain.taskIds.length}
-                  className="chain-tab" onClick={() => setSelectedChainId(chain.id)}>
+                  className="chain-tab" tabIndex={chain.id === activeChainId ? 0 : -1} aria-controls="route-tasks"
+                  onClick={() => { if (chain.id !== activeChainId) previewRoute(selectedStage,chain.id); }}
+                  onKeyDown={event => {
+                    const next = event.key === 'Home' ? 0 : event.key === 'End' ? chains.length - 1 :
+                      event.key === 'ArrowRight' ? (index + 1) % chains.length :
+                      event.key === 'ArrowLeft' ? (index + chains.length - 1) % chains.length : -1;
+                    if (next === -1 || event.altKey || event.ctrlKey || event.metaKey) return;
+                    event.preventDefault();
+                    event.currentTarget.parentElement?.querySelectorAll('button')[next]?.focus();
+                    previewRoute(selectedStage,chains[next].id);
+                  }}>
                   <span>{track === '主线' ? '主线' : chain.title.replace(/^支线\s*·\s*/, '')}</span>
                   <small>{completed}/{chain.taskIds.length}</small>
                 </button>;
               })}
             </div>}
-            <div className="mission-list-controls"><span>当前列表 {renderedStageTasks.length}/{visibleStageTasks.length}</span><button type="button" className="text-button" onClick={() => setHideCompletedTasks(value => !value)}>{hideCompletedTasks ? '显示已完成' : '收起已完成'}</button></div>
-            <div className="mission-scroll">
-              {renderedStageTasks.map((item, index) => {
+            <div className="mission-list-controls">
+              {activeChain && <label className="route-picker course-picker">
+                <select aria-label="切换任务路线" value={activeChain.id} onChange={event => previewRoute(selectedStage,event.target.value)}>
+                  {currentStage.chains?.map(chain => {
+                    const done = chain.taskIds.filter(id => state.progress[id]?.status === 'completed').length;
+                    return <option key={chain.id} value={chain.id}>{chain.track === 'main' ? '主线' : chain.title}　{done}/{chain.taskIds.length}</option>;
+                  })}
+                </select>
+                <ChevronDown size={16} aria-hidden="true"/>
+              </label>}
+              <span className={activeChain ? 'route-count' : ''}>当前列表 {renderedStageTasks.length}/{visibleStageTasks.length}</span>
+              <button type="button" className="text-button" onClick={() => setHideCompletedTasks(value => !value)}>{hideCompletedTasks ? '显示已完成' : '收起已完成'}</button>
+            </div>
+            <div className="mission-scroll" id="route-tasks">
+              {!renderedStageTasks.length && hideCompletedTasks && <p className="route-empty">本路线已完成。点击“显示已完成”可重新查看任务。</p>}
+              {renderedStageTasks.map(({ item, number }) => {
                 const progress = state.progress[item.id];
                 const unlocked = isTaskUnlocked(campaign, state.progress, item.id);
                 const active = item.id === task.id;
                 const missing = [...(item.prerequisites ?? []), ...(item.unlockAfter ?? [])].filter(id => state.progress[id]?.status !== 'completed');
                 const lockReason = unlocked ? '' : missing.length ? `待完成前置：${missing.map(id => allTasks.find(candidate => candidate.id === id)?.title ?? id).join('、')}` : '前置阶段尚未完成验收';
                 return <button key={item.id} data-task-id={item.id} aria-current={active ? 'true' : undefined} className={`mission-row ${active ? 'mission-active' : ''} ${!unlocked ? 'mission-locked' : ''} ${progress?.status === 'completed' ? 'mission-completed' : ''}`} onKeyDown={event => { if (event.repeat && event.key === 'Enter') event.preventDefault(); }} onClick={() => beginTask(item)}>
-                  <span className="mission-ordinal">{String(index + 1).padStart(2, '0')}</span>
+                  <span className="mission-ordinal">{String(number).padStart(2, '0')}</span>
                   <span className="mission-data">
                     <strong>{item.title}</strong>
                     <small>{item.minutes} 分钟 · {item.kind === 'boss' ? '综合验收' : item.kind === 'recall' ? '主动回忆' : item.kind === 'practice' ? '动手练习' : '概念学习'} · {progress?.status === 'completed' ? '已完成' : unlocked ? '可学习' : '待解锁'}</small>
-                    <small>+{getTaskReward(item).xp} XP · +{formatHafverCoins(getTaskReward(item).coins)} 哈弗币{getTaskReward(item).items.length ? ' · 徽记' : ''}</small>
                     {lockReason && <small className="mission-lock-reason">{lockReason}</small>}
                   </span>
                   <span className="mission-status">

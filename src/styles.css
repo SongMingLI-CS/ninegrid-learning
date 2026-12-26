@@ -186,30 +186,30 @@ textarea[readonly], textarea:disabled { background: var(--soft); }
 .page-wrap { width: var(--page); margin: 0 auto; }
 .season-banner {
   position: relative; display: grid; align-items: center; grid-template-columns: minmax(0,1fr) 19% minmax(334px,31%);
-  gap: clamp(12px,1.75vw,26px); padding: 26px 30px; margin-top: 24px;
+  gap: clamp(12px,1.75vw,26px); padding: 16px 22px; margin-top: 16px;
   border-radius: 22px; background: linear-gradient(108deg,#ebf2ff 8%,#e7efff 54%,#ede9fb 100%);
 }
 .banner-content, .next-lesson, .next-actions, .operations-layout > *, .mission-data, .stage-information { min-width: 0; }
-.course-mark { width: 100%; max-width: 255px; justify-self: center; pointer-events: none; }
+.course-mark { width: 100%; max-width: 180px; justify-self: center; pointer-events: none; }
 .eyebrow { gap: 7px; flex-wrap: wrap; color: #435886; font-size: 14px; font-weight: 500; }
 .eyebrow svg:nth-of-type(3) { margin-left: 7px; }
 .meta-divider { width: 1px; height: 14px; margin-inline: 6px; background: #bac9eb; }
-.banner-content h1 { margin: 10px 0 7px; font-size: clamp(26px, 2.5vw, 38px); letter-spacing: -.025em; }
+.banner-content h1 { margin: 4px 0; font-size: clamp(24px, 2.15vw, 32px); letter-spacing: -.025em; }
 .banner-content p { text-wrap: balance; font-size: 15px; color: #485979; }
-.banner-progress { margin-top: 17px; max-width: 550px; }
+.banner-progress { margin-top: 8px; max-width: 550px; }
 .progress-amount { justify-content: space-between; font-variant-numeric: tabular-nums; font-size: 14px; color: var(--body); }
 .progress-amount b { color: var(--ink); }
 .progress-amount strong { color: var(--blue-dark); font-size: 17px; }
 .progress-track, .vault-summary-track { margin-top: 6px; height: 7px; background: #d0ddf8; border-radius: 7px; }
 .progress-track i, .vault-summary-track i { display: block; height: 100%; background: var(--blue); border-radius: inherit; }
 .next-lesson {
-  background: rgb(255 255 255 / 95%); border-radius: 17px; padding: 20px 22px;
+  background: rgb(255 255 255 / 95%); border-radius: 14px; padding: 12px 16px;
   box-shadow: 0 6px 20px rgb(55 68 132 / 6%);
 }
 .next-label { justify-content: space-between; color: var(--muted); font-size: 14px; }
 .next-label > span:first-child { color: var(--blue-dark); font-weight: 600; }
 .next-label > span { gap: 5px; }
-.next-lesson > strong { display: block; margin: 8px 0 18px; font-size: 21px; line-height: 1.45; }
+.next-lesson > strong { display: block; margin: 3px 0 10px; font-size: 19px; line-height: 1.45; }
 .next-actions { gap: 10px; flex-wrap: wrap; }
 .next-actions button { flex: 1 0 auto; padding: 10px 13px; min-height: 46px; }
 .next-actions .primary-action { flex-grow: 2; }
@@ -218,17 +218,17 @@ textarea[readonly], textarea:disabled { background: var(--soft); }
 .course-context h1 { font-size: 18px; }
 .course-context > span { margin-left: 6px; font-size: 14px; flex: none; }
 .course-context button { margin-left: auto; flex: none; }
-.section-switcher { min-height: 66px; margin: 7px 0 18px; border-bottom: 1px solid var(--line); }
+.section-switcher { min-height: 54px; margin: 4px 0 12px; border-bottom: 1px solid var(--line); }
 .section-switcher .banner-edit { color: var(--blue); font-weight: 600; margin-left: auto; }
 .section-heading { display: none; }
 .section-controls { gap: clamp(12px,2.1vw,36px); }
 .subtab { min-height: 48px; padding: 6px 3px; color: var(--muted); font-size: 16px; position: relative; }
 .subtab.selected { color: var(--blue-dark); font-weight: 650; }
-.subtab.selected::after { content: ""; position: absolute; inset: auto 3px -10px; height: 3px; border-radius: 2px; background: var(--blue); }
+.subtab.selected::after { content: ""; position: absolute; inset: auto 3px -4px; height: 3px; border-radius: 2px; background: var(--blue); }
 @media (min-width:1321px) {
   .section-heading { display: block; }
   .section-controls { display: none; }
-  .section-switcher { margin: 7px 0 0; border: none; min-height: 64px; }
+  .section-switcher { margin: 2px 0 0; border: none; min-height: 56px; }
   .section-switcher .banner-edit { background: white; border: 1px solid var(--line); }
   .app-shell:not([data-page=missions]) .page-wrap {
     display: grid;
@@ -246,9 +246,9 @@ textarea[readonly], textarea:disabled { background: var(--soft); }
   }
 }
 @media (max-width:1100px) {
-  .season-banner { padding: 22px; grid-template-columns: minmax(0,1fr) 17% minmax(304px,34%); }
+  .season-banner { padding: 14px 18px; grid-template-columns: minmax(0,1fr) 17% minmax(304px,34%); }
   .eyebrow { font-size: 13px; }
-  .next-lesson { padding: 17px; }
+  .next-lesson { padding: 12px; }
 }
 @media (max-width:940px) {
   .season-banner { grid-template-columns: minmax(0,1fr) minmax(275px,42%); gap: 18px; }
@@ -258,17 +258,19 @@ textarea[readonly], textarea:disabled { background: var(--soft); }
   .next-lesson > strong { font-size: 19px; }
 }
 @media (max-width:700px) {
-  .season-banner { margin-top: 14px; padding: 18px 14px 14px; grid-template-columns: minmax(0,1fr); gap: 16px; border-radius: 19px; }
+  .season-banner { margin-top: 10px; padding: 12px; grid-template-columns: minmax(0,1fr); gap: 10px; border-radius: 16px; }
   .season-banner .course-mark { display: block; position: absolute; width: clamp(78px,20vw,100px); top: 12px; right: 10px; }
   .banner-content { padding-inline: 4px; }
-  .banner-content h1 { margin: 9px 23% 7px 0; font-size: clamp(21px,5.9vw,27px); }
-  .banner-content p { font-size: 14px; }
+  .banner-content h1 { margin: 3px 23% 0 0; font-size: clamp(21px,5.9vw,27px); }
+  .banner-content p { display: none; }
   .eyebrow { font-size: 13px; gap: 5px; padding-right: 22%; }
   .meta-divider { margin-inline: 2px; }
   .eyebrow svg:nth-of-type(3) { margin-left: 1px; }
-  .banner-progress { margin-top: 10px; max-width: none; }
-  .next-lesson { padding: 14px 16px; border-radius: 14px; }
-  .next-lesson > strong { font-size: 18px; margin: 5px 0 12px; }
+  .banner-progress { margin-top: 6px; max-width: none; }
+  .next-lesson { background: transparent; box-shadow: none; padding: 0; }
+  .next-lesson > strong { font-size: 16px; margin: 0 4px 8px; }
+  .next-label { display: none; }
+  .quick-review { background: white; }
   .course-context { margin-top: 6px; }
   .course-context h1 { font-size: 16px; }
   .course-context > span, .section-switcher .banner-edit span { display: none; }
@@ -291,7 +293,6 @@ textarea[readonly], textarea:disabled { background: var(--soft); }
   .banner-content h1 { margin-right: 0; }
   .section-switcher .banner-edit, .search-button { width: 36px; }
   .subtab { font-size: 13px; }
-  .next-lesson { padding: 12px; }
   .next-actions button { font-size: 14px; padding-inline: 7px; }
 }
 
@@ -307,7 +308,7 @@ textarea[readonly], textarea:disabled { background: var(--soft); }
   box-shadow: var(--shadow); border-radius: var(--radius);
 }
 .mission-rail { grid-column: 1; padding: 12px; }
-.mission-board { grid-column: 2; padding: 19px 16px 8px; }
+.mission-board { grid-column: 2; padding: 14px 16px 8px; }
 .mission-detail { grid-column: 3; padding: 16px 24px; }
 .rewards-panel { grid-column: 1/-1; display: grid; padding: 22px; gap: 16px 32px; grid-template-columns: 1.3fr 1fr 1fr; }
 .rail-head, .detail-topline, .mission-list-controls, .board-footer, .profile-mini, .evidence-head,
@@ -334,14 +335,34 @@ textarea[readonly], textarea:disabled { background: var(--soft); }
 }
 .stage-selected .stage-chevron, .mission-completed .mission-status, .mission-active .mission-status { color: var(--blue); }
 .campaign-note { border-top: 1px solid var(--line); margin: 10px 6px 0; padding: 4px 0; font-size: 14px; }
-.campaign-note p, .board-header details p { margin: 4px 0 10px; font-size: 14px; }
+.campaign-note p, #stage-description p { margin: 4px 0 10px; font-size: 14px; }
 .sidebar-lower { padding: 10px 6px 2px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
 .service-row small { margin-left: auto; }
 .profile-mini { margin-top: 8px; }
 .profile-xp { color: var(--violet); }
 .micro-label, .detail-tag, .lesson-kicker { font-size: 14px; font-weight: 600; color: var(--blue); }
-.board-header h2 { margin: 4px 0; font-size: 19px; }
+.board-header { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 4px 8px; margin-bottom: 12px; }
+.board-header h2 { font-size: 18px; }
+.board-header > small, #stage-description { grid-column: 1/-1; }
 .board-header > small { font-size: 14px; }
+.stage-toggle { color: var(--blue-dark); font-size: 14px; padding: 4px 7px; gap: 4px; }
+.stage-toggle[aria-expanded=true] { background: var(--blue-light); }
+#stage-description { padding: 12px; border-radius: 10px; background: var(--soft); font-size: 14px; }
+#stage-description h3 { font-size: 15px; }
+.course-picker, .compact-goals { display: none; }
+.course-picker { position: relative; min-width: 0; color: var(--ink); }
+.course-picker select {
+  width: 100%; min-width: 0; max-width: 100%; min-height: 44px; appearance: none; text-overflow: ellipsis;
+  background: var(--soft); border: 1px solid var(--line); border-radius: 10px; padding: 6px 28px 6px 10px; font-size: 16px; font-weight: 600;
+}
+.course-picker svg { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); pointer-events: none; }
+.route-empty { padding: 18px 12px; text-align: center; font-size: 14px; }
+.route-picker { color: var(--blue-dark); flex: 1; }
+.route-picker select { background: var(--blue-light); border-color: #cedbfc; }
+@media (forced-colors: active) {
+  .course-picker select { appearance: auto; }
+  .course-picker svg { display: none; }
+}
 .chain-tabs { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px; }
 .chain-tab {
   padding: 8px 10px; text-align: left; font-size: 14px; color: var(--body); background: var(--soft);
@@ -350,12 +371,13 @@ textarea[readonly], textarea:disabled { background: var(--soft); }
 .chain-tab small { white-space: nowrap; font-size: 13px; }
 .chain-tab[aria-selected=true] { background: var(--blue-light); color: var(--blue-dark); border-color: #adc2fa; font-weight: 600; }
 .chain-tab[aria-selected=true] small { color: inherit; }
-.mission-list-controls { font-size: 14px; color: var(--muted); margin: 7px 0 3px; }
+.mission-list-controls { font-size: 14px; color: var(--muted); margin: 4px 0 0; }
 .mission-scroll {
   overflow-y: auto; max-height: min(78vh,980px); scrollbar-width: thin;
   scrollbar-color: #c8d0e3 transparent; margin-inline: -5px; padding: 5px;
 }
-.mission-row { padding: 14px 10px; margin-bottom: 3px; }
+.mission-row { padding: 9px 8px; margin-bottom: 2px; }
+.mission-data small { margin-top: 2px; }
 .mission-locked { color: #495774; }
 .mission-lock-reason { font-size: 13px; }
 .plan-add-row { border: 1px dashed var(--edge); color: var(--blue); }
@@ -433,10 +455,14 @@ textarea[readonly], textarea:disabled { background: var(--soft); }
 .global-footer { padding-block: 28px; }
 @media (max-width:1150px) {
   .operations-layout { grid-template-columns: minmax(320px,1fr) minmax(0,1.33fr); gap: 14px; }
-  .mission-rail { grid-column: 1/-1; }
-  .stage-list { grid-template-columns: repeat(4,minmax(0,1fr)); }
-  .stage-card { gap: 7px; padding: 10px 8px; }
-  .mission-board { grid-column: 1; }
+  .mission-rail, .stage-heading, .chain-tabs, .route-count { display: none; }
+  .mission-board { grid-column: 1; padding: 12px; }
+  .course-picker, .compact-goals { display: block; }
+  .board-header { margin-bottom: 8px; gap: 6px; }
+  .mission-list-controls { gap: 8px; }
+  .mission-list-controls .text-button { flex: none; padding-inline: 6px; }
+  .mission-scroll { margin-top: 4px; }
+  .mission-row { gap: 8px; padding-inline: 7px; }
   .mission-detail { grid-column: 2; padding: 14px 17px; }
   .sidebar-lower { display: flex; justify-content: space-between; padding-top: 6px; }
   .profile-mini { margin: 0; }
@@ -447,11 +473,7 @@ textarea[readonly], textarea:disabled { background: var(--soft); }
   .backup-link { grid-column: 1; grid-row: 5; }
 }
 @media (max-width:900px) {
-  .stage-list { grid-template-columns: repeat(2,minmax(0,1fr)); }
-  .stage-card { padding: 12px; }
   .mission-scroll { max-height: 520px; }
-  .mission-board { padding-inline: 12px; }
-  .chain-tab { padding-inline: 8px; font-size: 13px; }
 }
 @media (max-width:735px) {
   .operations-layout, .rewards-panel { grid-template-columns: minmax(0,1fr); gap: 14px; }
@@ -461,18 +483,44 @@ textarea[readonly], textarea:disabled { background: var(--soft); }
   .global-footer > span:last-child { display: none; }
 }
 @media (max-width:580px) {
-  .mission-rail { padding: 9px; }
-  .stage-list { grid-template-columns: minmax(0,1fr); gap: 4px; }
-  .stage-card { padding: 12px 10px; gap: 12px; }
-  .stage-information strong { font-size: 16px; }
-  .rail-head { margin-bottom: 2px; }
-  .campaign-note { margin-top: 6px; }
+  .mission-board { padding: 10px; }
+  .mission-list-controls .text-button { font-size: 14px; }
+  .board-header > small { font-size: 13px; }
+  .mission-row { grid-template-columns: 28px minmax(0,1fr) 18px; padding-inline: 5px; }
+  .mission-ordinal { width: 28px; height: 28px; }
+  .mission-data small { font-size: 12px; }
   .detail-section-title { flex-wrap: wrap; }
   .detail-mini:nth-child(2) { order: 3; flex-basis: 100%; }
   .mission-scroll { max-height: 420px; }
   .global-footer { justify-content: center; }
 }
 
+
+@media (max-width: 1150px) and (max-height: 640px) {
+  .season-banner { margin-top: 6px; padding: 8px 10px; gap: 6px; }
+  .season-banner .course-mark, .banner-content p, .eyebrow, .next-label, .next-lesson > strong { display: none; }
+  .banner-content h1 { margin: 0; font-size: 18px; }
+  .banner-progress { margin-top: 0; }
+  .progress-track { height: 4px; margin-top: 1px; }
+  .progress-amount, .progress-amount strong { font-size: 13px; }
+  .next-lesson { background: transparent; box-shadow: none; padding: 0; }
+  .quick-review { background: white; }
+  .section-switcher { min-height: 48px; margin: 0 0 6px; }
+  .subtab { min-height: 44px; }
+  .subtab.selected::after { bottom: -3px; }
+  .mission-board { padding: 8px; }
+  .board-header { margin-bottom: 4px; gap: 4px; }
+  .board-header:has(.stage-toggle[aria-expanded=false]) > small { display: none; }
+  .mission-scroll { margin-top: 0; }
+  .mission-row { padding-block: 6px; }
+}
+@media (min-width: 600px) and (max-width: 1150px) and (max-height: 500px) {
+  .topbar { min-height: 54px; padding-block: 4px; }
+  .season-banner { grid-template-columns: minmax(0,1fr) minmax(278px,42%); margin-top: 4px; padding: 5px 10px; }
+  .banner-content h1 { font-size: 16px; }
+  .app-shell[data-page=missions] .section-switcher { margin-bottom: 4px; }
+  .mission-board { padding-block: 5px; }
+}
 
 /* Recall and recovery */
 .utility-screen, .today-schedule { max-width: 1150px; margin: 22px auto; }
