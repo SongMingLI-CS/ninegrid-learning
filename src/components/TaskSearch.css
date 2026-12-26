@@ -1,0 +1,75 @@
+.task-search {
+  color: var(--ink);
+  background: var(--surface);
+  width: min(620px, 94vw);
+  height: min(640px, 88dvh);
+  max-width: 100%;
+  max-height: 100%;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: 0 20px 70px rgb(14 32 63 / 20%);
+  overscroll-behavior: contain;
+}
+.task-search[open] { display: flex; flex-direction: column; }
+.task-search::backdrop { background: rgb(22 32 55 / 44%); }
+body:has(.task-search[open]) { overflow: hidden; }
+.task-search header, .task-search footer, .task-search-field, .task-search-filters, .task-search-results button {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.task-search header { padding: 10px 12px 8px 20px; }
+.task-search .icon-button { width: 44px; min-height: 44px; flex: none; }
+.task-search-field {
+  margin-inline: 18px; border: 1px solid var(--edge); border-radius: 11px;
+  padding-inline: 13px 2px; color: var(--muted);
+}
+.task-search-field:focus-within { border-color: var(--blue); box-shadow: 0 0 0 3px var(--blue-light); }
+.task-search .task-search-field input[type=text] {
+  flex: 1; min-width: 0; height: 46px; color: var(--ink); font-size: 16px;
+  padding: 0; outline: 0; border: none; box-shadow: none; background: transparent;
+}
+.task-search .task-search-filters select { width: auto; }
+.task-search-filters { margin: 12px 18px; font-size: 14px; color: var(--muted); }
+.task-search .task-search-filters select {
+  font: inherit; min-width: 0; color: var(--body); padding-inline: 8px;
+  border-radius: 8px; border: 1px solid var(--line); background: var(--soft); min-height: 44px;
+}
+.task-search-filters span { margin-left: auto; white-space: nowrap; }
+.task-search-results {
+  overflow: auto; overscroll-behavior: contain; padding: 4px 8px; border-top: 1px solid var(--line);
+  scrollbar-gutter: stable;
+}
+.task-search-results button {
+  width: 100%; padding: 12px; border-radius: 9px; text-align: left;
+  font-size: 15px; color: var(--body); background: transparent;
+}
+.task-search-results button:hover { background: var(--soft); }
+.task-search-results [aria-selected=true] { background: var(--blue-light); color: var(--blue-dark); }
+.task-search-results strong, .task-search-results small { display: block; }
+.task-search-results strong { font-weight: 600; line-height: 1.5; }
+.task-search-results small { margin-top: 4px; }
+.task-search-results small span { display: inline-block; }
+.task-search-results [aria-selected=true]:hover { background: var(--blue-light); }
+.task-search-results [data-status] { flex: none; display: flex; gap: 4px; align-items: center; color: var(--muted); font-size: 13px; }
+.task-search-results [data-status=ready] { color: var(--blue-dark); }
+.task-search-empty { text-align: center; padding: 32px 12px; }
+.task-search-empty button { display: block; min-height: 44px; margin: 4px auto; }
+.task-search footer { margin-top: auto; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; padding: 12px 18px; }
+@media (max-width: 600px), (max-height: 500px) {
+  .task-search { width: 100%; height: var(--search-height, 100dvh); inset: var(--search-top, 0px) 0 auto; margin: 0; border: 0; border-radius: 0; padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom); }
+  .task-search header { padding: 4px 6px 4px 14px; }
+  .task-search h2 { font-size: 18px; }
+  .task-search-field, .task-search-filters { margin-inline: 12px; }
+  .task-search-filters { margin-block: 8px; gap: 5px; }
+  .task-search .task-search-filters select { font-size: 16px; padding-inline: 4px; }
+  .task-search-results { padding-inline: 4px; scrollbar-gutter: auto; }
+  .task-search-results button { padding: 11px 10px; }
+  .task-search footer { padding: 9px 14px; }
+  .task-search footer span:last-child { display: none; }
+}
+@media (max-height: 440px) {
+  .task-search header { position: absolute; right: 0; top: 4px; }
+  .task-search header h2 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .task-search footer { display: none; }
+  .task-search-field { margin: 8px 60px 0 10px; }
+}

@@ -1,4 +1,5 @@
 import { requestGenerationBatch } from './lib/generationRequest';
+import { TaskSearch, type TaskLocation } from './components/TaskSearch';
 import { AccountUsage } from './components/AccountUsage';
 import { clearChallengeDrafts } from './lib/challengeDraft';
 import { checkActive, operationId as createOperationId, requestSignal } from './lib/browserSupport';
@@ -192,6 +193,9 @@ function App() {
   const [note, setNote] = useState('');
   const [diagnosticMode, setDiagnosticMode] = useState(false);
   const [hideCompletedTasks, setHideCompletedTasks] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const [locationRequest, setLocationRequest] = useState<TaskLocation | null>(null);
 
   const campaign = state.campaign;
   const currentState = useRef(state); currentState.current = state;
@@ -239,18 +243,42 @@ function App() {
   const recommendationTasks = readyTasks.filter(item => !state.knownTasks?.[item.id]);
   const nextMission = recommendationTasks.find(item => (item.track ?? 'main') === 'main') ?? recommendationTasks[0];
 
+  const locateTask = (location: TaskLocation) => {
+    setSearchOpen(false);
+    setSelectedStage(location.stageIndex);
+    setSelectedChainId(location.chainId);
+    setSelectedTaskId(location.taskId);
+    if (state.progress[location.taskId]?.status === 'completed') setHideCompletedTasks(false);
+    setLocationRequest(location);
+    setDiagnosticMode(false);
+    setAdaptation(null);
+    setTab('missions');
+  };
+
   useEffect(() => {
     if (tab !== 'missions') return;
-    const frame = requestAnimationFrame(() => {
+    // Let the browser finish restoring the scroll position after closing the dialog.
+    let frame: number;
+    const place = () => {
       const list = document.querySelector<HTMLElement>('.mission-scroll');
       const active = list?.querySelector<HTMLElement>('.mission-row[aria-current="true"]');
       if (!list || !active) return;
+      if (locationRequest && locationRequest.taskId === active.dataset.taskId) {
+        active.focus({ preventScroll: true });
+        active.scrollIntoView?.({ block: 'center', behavior: 'instant' });
+        setLocationRequest(null);
+        return;
+      }
       const listBounds = list.getBoundingClientRect(); const taskBounds = active.getBoundingClientRect();
       if (taskBounds.top < listBounds.top) list.scrollBy({ top: taskBounds.top - listBounds.top - 8, behavior: 'smooth' });
       else if (taskBounds.bottom > listBounds.bottom) list.scrollBy({ top: taskBounds.bottom - listBounds.bottom + 8, behavior: 'smooth' });
+    };
+    frame = requestAnimationFrame(() => {
+      if (locationRequest) frame = requestAnimationFrame(place);
+      else place();
     });
     return () => cancelAnimationFrame(frame);
-  }, [tab, selectedTaskId, selectedStage, activeChainId]);
+  }, [tab, selectedTaskId, selectedStage, activeChainId, locationRequest]);
 
   const saveGuestResult = (next: LearningState) => {
     if (loaded.warning && !allowOverwrite) throw new Error('原存档无法读取。请先导出旧存档，并确认允许使用新存档。');
@@ -1433,6 +1461,8 @@ function App() {
   };
 
   const timeLabel = `${String(Math.floor(seconds / 3600)).padStart(2, '0')}:${String(Math.floor(seconds / 60) % 60).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+  const taskEditable = !!task && !readOnly && taskProgress?.status !== 'completed'
+    && isTaskUnlocked(campaign, state.progress, task.id);
   const stageMainline = currentStage?.mainlineTaskIds ?? currentStage?.tasks.filter(item => (item.track ?? 'main') === 'main').map(item => item.id) ?? [];
   const stageProgress = stageMainline.filter(id => state.progress[id]?.status === 'completed').length;
   const renderedStageTasks = hideCompletedTasks ? visibleStageTasks.filter(item => state.progress[item.id]?.status !== 'completed') : visibleStageTasks;
@@ -1645,7 +1675,11 @@ function App() {
               aria-current={tab === key ? 'page' : undefined} onClick={() => setTab(key)}>{title}</button>)}
           </div>
           <button className="banner-edit" onClick={openGoal} aria-label="新建课程" title="新建课程"><Plus size={17}/><span>新建课程</span></button>
-          <button className="icon-button search-button" aria-label="搜索任务" onClick={() => flash({ title: '行动筛选', body: '从课程目录中选择想追踪的任务。' })}><Search size={17}/></button>
+          <button ref={searchButton} type="button" className="icon-button search-button" aria-label="搜索任务"
+            title="搜索任务" aria-haspopup="dialog" onClick={() => setSearchOpen(true)}><Search size={17}/></button>
+          {searchOpen && <TaskSearch key={campaign.id} campaign={campaign} progress={state.progress}
+            onDismiss={() => { setSearchOpen(false); requestAnimationFrame(() => searchButton.current?.focus()); }}
+            onLocate={locateTask}/>}
         </div>
 
         {tab === 'today' ? <TodaySchedule readOnly={readOnly} schedule={dailyPlan} tasks={allTasks} progress={state.progress} reviews={state.reviews} recommendedTask={nextMission} noRecommendation={diagnosedAsKnown && !nextMission ? '诊断已记录为已掌握；当前仍是阶段前置，完成并结算后才能解锁后续任务。' : undefined} budgetMinutes={getDailyBudgetMinutes(state, localDate)} onVideoWatched={index => update(previous => markVideoWatched(previous, localDate, index))} onStart={(t, kind) => { if (kind === 'review') { const target = dueReview.find(card => card.taskId === t.id); if (!target || reviewSending || checkingReview) return; if (!pendingReview && !reviewAnswer && selectedReview?.taskId !== t.id) resetReview(target); else if (reviewAnswer && activeReview?.taskId !== t.id) setReviewWarning('已保留上次回答。请先完成或放弃该回答，再切换题目。'); setTab('reviews'); } else { setDiagnosticMode(false); void beginTask(t); } }} onGenerate={() => void requestAiSchedule()} onAdjust={adjustToday} busy={busy === 'schedule'} error={scheduleError}/>
@@ -1731,7 +1765,7 @@ function App() {
                 const active = item.id === task.id;
                 const missing = [...(item.prerequisites ?? []), ...(item.unlockAfter ?? [])].filter(id => state.progress[id]?.status !== 'completed');
                 const lockReason = unlocked ? '' : missing.length ? `待完成前置：${missing.map(id => allTasks.find(candidate => candidate.id === id)?.title ?? id).join('、')}` : '前置阶段尚未完成验收';
-                return <button key={item.id} data-task-id={item.id} aria-current={active ? 'true' : undefined} className={`mission-row ${active ? 'mission-active' : ''} ${!unlocked ? 'mission-locked' : ''} ${progress?.status === 'completed' ? 'mission-completed' : ''}`} onClick={() => beginTask(item)}>
+                return <button key={item.id} data-task-id={item.id} aria-current={active ? 'true' : undefined} className={`mission-row ${active ? 'mission-active' : ''} ${!unlocked ? 'mission-locked' : ''} ${progress?.status === 'completed' ? 'mission-completed' : ''}`} onKeyDown={event => { if (event.repeat && event.key === 'Enter') event.preventDefault(); }} onClick={() => beginTask(item)}>
                   <span className="mission-ordinal">{String(index + 1).padStart(2, '0')}</span>
                   <span className="mission-data">
                     <strong>{item.title}</strong>
@@ -1758,17 +1792,17 @@ function App() {
             <div className="detail-grid"><div className="detail-mini"><Clock3 size={14}/><span><small>建议时长</small><strong>{task.minutes} 分钟</strong></span></div><div className="detail-mini"><Trophy size={14}/><span><small>任务独立奖励</small><strong>+{getTaskReward(task).xp} XP · +{formatHafverCoins(getTaskReward(task).coins)} 哈弗币{getTaskReward(task).items.length ? ' · 稀有徽记' : ''}</strong></span></div><div className="detail-mini"><Target size={14}/><span><small>行动类型</small><strong>{task.kind === 'boss' ? '综合验收' : task.kind === 'recall' ? '合书回忆' : task.kind === 'practice' ? '动手实战' : '线索调查'}</strong></span></div></div>
             <div className="detail-section acceptance-callout"><div className="detail-section-title"><span className="section-index">✓</span><strong>通过标准</strong></div><p>{task.acceptance}</p></div>
 
-            <div className="detail-section"><div className="detail-section-title"><span className="section-index">01</span><strong>学习目标</strong><small>{taskProgress?.completedObjectives.length ?? 0}/{task.objectives.length} 已确认</small></div><div className="objective-list">{task.objectives.map(objective => <label key={objective.id} className={`objective-item ${(taskProgress?.completedObjectives ?? []).includes(objective.id) ? 'objective-checked' : ''}`}><input type="checkbox" checked={(taskProgress?.completedObjectives ?? []).includes(objective.id)} disabled={taskProgress?.status === 'completed' || !isTaskUnlocked(campaign, state.progress, task.id)} onChange={() => update(updateObjective(state, task.id, objective.id))}/><span className="custom-check"><Check size={12}/></span><span>{objective.text}</span></label>)}</div></div>
+            <div className="detail-section"><div className="detail-section-title"><span className="section-index">01</span><strong>学习目标</strong><small>{taskProgress?.completedObjectives.length ?? 0}/{task.objectives.length} 已确认</small></div><div className="objective-list">{task.objectives.map(objective => <label key={objective.id} className={`objective-item ${(taskProgress?.completedObjectives ?? []).includes(objective.id) ? 'objective-checked' : ''}`}><input type="checkbox" checked={(taskProgress?.completedObjectives ?? []).includes(objective.id)} disabled={!taskEditable} onChange={() => update(updateObjective(state, task.id, objective.id))}/><span className="custom-check"><Check size={12}/></span><span>{objective.text}</span></label>)}</div></div>
 
             <div className="detail-section steps-section"><div className="detail-section-title"><span className="section-index">02</span><strong>行动路线</strong><span className="route-difficulty">按顺序推进</span></div><div className="action-steps">{task.steps.map((step, index) => <div className="action-step" key={`${index}-${step}`}><span>{String(index + 1).padStart(2, '0')}</span>{step}</div>)}</div></div>
 
             {task.resources.length > 0 && <div className="sources-row"><BookOpen size={14}/><span>原始资料线索</span>{task.resources.map(source => <a key={source.url} href={source.url} target="_blank" rel="noreferrer">{source.title}<SquareArrowOutUpRight size={11}/></a>)}</div>}
 
-            <div className="evidence-box"><div className="evidence-head"><span><FileText size={15}/>行动记录与撤离证据</span><span>{taskProgress?.evidence?.trim().length ?? 0} 字</span></div><textarea aria-label="行动记录与撤离证据" value={taskProgress?.evidence ?? ''} disabled={taskProgress?.status === 'completed'} onChange={event => update(setEvidence(state, task.id, event.target.value))} placeholder={task.kind === 'recall' ? '先不看笔记，把答案用自己的话写下来。也可以贴上你亲手写的代码或作品路径。' : '记录你做了什么、观察到什么、还卡在哪里。也可以贴作品路径或关键代码…'} /><div className="evidence-footer"><span>提交至少 20 字的答案、过程或作品说明</span><span>{taskProgress?.status === 'completed' ? '撤离成功' : accountUser ? syncStatus === 'saved' ? '已同步到服务器' : syncStatus === 'saving' ? '正在同步…' : '服务器尚未确认保存' : '记录仅保存在此设备'}</span></div></div>
+            <div className="evidence-box"><div className="evidence-head"><span><FileText size={15}/>行动记录与撤离证据</span><span>{taskProgress?.evidence?.trim().length ?? 0} 字</span></div><textarea aria-label="行动记录与撤离证据" value={taskProgress?.evidence ?? ''} disabled={!taskEditable} onChange={event => update(setEvidence(state, task.id, event.target.value))} placeholder={task.kind === 'recall' ? '先不看笔记，把答案用自己的话写下来。也可以贴上你亲手写的代码或作品路径。' : '记录你做了什么、观察到什么、还卡在哪里。也可以贴作品路径或关键代码…'} /><div className="evidence-footer"><span>提交至少 20 字的答案、过程或作品说明</span><span>{taskProgress?.status === 'completed' ? '撤离成功' : accountUser ? syncStatus === 'saved' ? '已同步到服务器' : syncStatus === 'saving' ? '正在同步…' : '服务器尚未确认保存' : '记录仅保存在此设备'}</span></div></div>
 
             {taskProgress?.evaluation && <div className={`evaluation-card ${taskProgress.evaluation.passed ? 'evaluation-pass' : 'evaluation-retry'}`}><div className="evaluation-header"><span>{taskProgress.verification === 'ai' ? <Sparkles size={15}/> : <ShieldCheck size={15}/>} {taskProgress.verification === 'ai' ? `AI 校准 · ${taskProgress.evaluation.score} 分` : '行动员自评'}{taskProgress.status === 'completed' && <span className="verdict-chip">已撤离</span>}</span><span className="evaluation-score">{taskProgress.evaluation.passed ? <CircleCheck size={15}/> : <RotateCcw size={14}/>}</span></div><p>{taskProgress.evaluation.feedback}</p>{taskProgress.evaluation.gaps.length > 0 && <ul>{taskProgress.evaluation.gaps.map(gap => <li key={gap}>{gap}</li>)}</ul>}<small>下一步：{taskProgress.evaluation.nextStep}</small></div>}
 
-            {taskProgress?.status !== 'completed' && <div className="assessment-actions"><button className="review-button" onClick={selfEvaluate} disabled={busy !== null || !taskProgress?.evidence.trim()}><ShieldCheck size={14}/>仅记录自评，不给掌握分</button><button className="ai-assessment-button" onClick={evaluateWithAI} disabled={busy !== null || !taskProgress?.evidence.trim()}>{busy === 'evaluate' ? <><span className="spinner"/> 正在核验…</> : <><Sparkles size={14}/>请 AI 核验</>}</button><button className={'extract-button ' + (taskProgress?.selfChecked || taskProgress?.evaluationSource === 'ai' && taskProgress?.evaluation?.passed ? 'extract-ready' : '')} onClick={() => void settleTask()} disabled={busy !== null}><span><ArrowUpRight size={17}/></span>结算任务 · +{getTaskReward(task).xp} XP</button></div>}
+            {taskEditable && <div className="assessment-actions"><button className="review-button" onClick={selfEvaluate} disabled={busy !== null || !taskProgress?.evidence.trim()}><ShieldCheck size={14}/>仅记录自评，不给掌握分</button><button className="ai-assessment-button" onClick={evaluateWithAI} disabled={busy !== null || !taskProgress?.evidence.trim()}>{busy === 'evaluate' ? <><span className="spinner"/> 正在核验…</> : <><Sparkles size={14}/>请 AI 核验</>}</button><button className={'extract-button ' + (taskProgress?.selfChecked || taskProgress?.evaluationSource === 'ai' && taskProgress?.evaluation?.passed ? 'extract-ready' : '')} onClick={() => void settleTask()} disabled={busy !== null}><span><ArrowUpRight size={17}/></span>结算任务 · +{getTaskReward(task).xp} XP</button></div>}
             {taskProgress?.status === 'completed' && <div className="completed-banner"><CircleCheck size={16}/><span>成果已归档 <small>{taskProgress.verification === 'ai' ? 'DeepSeek 核验' : '自行完成（未视为 AI 掌握）'}</small></span><span>+{getTaskReward(task).xp} XP</span></div>}
             <div className="detail-bottom"><span><span className="service-dot"/>{accountUser ? archiveStatus : saveError ? '本机自动保存失败' : '本机自动保存'}</span><span><ShieldCheck size={13}/>{accountUser ? '草稿可能保留在此设备' : '浏览器本地存储，未启用加密'}</span></div>
           </section>

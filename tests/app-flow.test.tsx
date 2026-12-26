@@ -26,6 +26,61 @@ describe('NumPy learning flow in the interface', () => {
   });
   afterEach(() => { cleanup(); setStorageScope(); vi.unstubAllGlobals(); });
 
+  it('locates a matching task without opening a lesson, saving progress or losing a draft', async () => {
+    render(<App/>);
+    await screen.findByText('访客 · 本机模式');
+    fireEvent.click(within(screen.getByRole('navigation', { name: '主导航' })).getByRole('button', { name: '课程总览' }));
+    fireEvent.change(screen.getByLabelText('行动记录与撤离证据'), { target: { value: '保留我写了一半的练习' } });
+    const before = JSON.stringify(localStorage);
+    const open = screen.getByRole('button', { name: '搜索任务' });
+    fireEvent.click(open);
+    const dialog = within(screen.getByRole('dialog', { name: '搜索任务' }));
+    const box = dialog.getByRole('combobox', { name: '搜索关键词' });
+    expect(document.activeElement).toBe(box);
+    fireEvent.change(box, { target: { value: 'ＳＨＡＰＥ   AXIS' } });
+    expect(within(dialog.getByRole('listbox')).getAllByRole('option')[0].textContent).toContain('校准仪表');
+    fireEvent.keyDown(box, { key: 'Enter', isComposing: true });
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    fireEvent.change(box, { target: { value: '一条肯定不存在的任务' } });
+    expect(within(dialog.getByRole('listbox')).queryByRole('option')).toBeNull();
+    fireEvent.keyDown(box, { key: 'Enter' });
+    fireEvent.click(dialog.getByRole('button', { name: '重置筛选' }));
+    fireEvent.change(dialog.getByLabelText('任务状态'), { target: { value: 'locked' } });
+    fireEvent.change(dialog.getByLabelText('任务路线'), { target: { value: 'branch' } });
+    const target = NUMPY_DEMO_CAMPAIGN.stages[2].tasks.find(item => item.track === 'branch')!;
+    fireEvent.change(box, { target: { value: target.title } });
+    expect(within(dialog.getByRole('listbox')).getAllByRole('option')[0].textContent).toContain('待解锁');
+    fireEvent.keyDown(box, { key: 'Enter' });
+    await waitFor(() => expect(document.activeElement?.getAttribute('data-task-id')).toBe(target.id));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.querySelector('.mission-active.mission-locked')?.textContent).toContain(target.title);
+    expect((screen.getByLabelText('行动记录与撤离证据') as HTMLTextAreaElement).disabled).toBe(true);
+    expect(JSON.stringify(localStorage)).toBe(before);
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('/api/lesson'))).toBe(false);
+    fireEvent.click(open);
+    const input = screen.getByRole('combobox', { name: '搜索关键词' });
+    fireEvent.change(input, { target: { value: '校准仪表' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect((screen.getByLabelText('行动记录与撤离证据') as HTMLTextAreaElement).value).toBe('保留我写了一半的练习');
+  });
+
+  it('moves between task matches by keyboard and returns to the opener on cancel', async () => {
+    render(<App/>);
+    await screen.findByText('访客 · 本机模式');
+    const open = screen.getByRole('button', { name: '搜索任务' });
+    fireEvent.click(open);
+    const dialog = within(screen.getByRole('dialog', { name: '搜索任务' }));
+    const input = dialog.getByRole('combobox', { name: '搜索关键词' });
+    const options = within(dialog.getByRole('listbox')).getAllByRole('option');
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(input.getAttribute('aria-activedescendant')).toBe(options[1].id);
+    fireEvent.keyDown(input, { key: 'ArrowUp' });
+    expect(input.getAttribute('aria-activedescendant')).toBe(options[0].id);
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(open));
+  });
+
   it('keeps guest rewards local and routes to a usable archive', async () => {
     vi.stubGlobal('scrollTo', vi.fn());
     render(<App/>);
