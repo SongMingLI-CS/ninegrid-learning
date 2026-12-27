@@ -13,7 +13,38 @@ function formatDuration(seconds: number): string {
 
 // With schedule, budgetMinutes is the effective DAILY budget, including persisted adjustments.
 // Without schedule it retains the legacy meaning of available minutes.
-export function YouTubeResources({ userId, task, budgetMinutes, schedule, language = 'mixed', onScheduleVideo }: { userId?: string; task: Task; budgetMinutes: number; schedule?: DailySchedule; language?: 'en' | 'zh' | 'mixed'; onScheduleVideo?: (video: VerifiedVideo, replace: boolean) => void }) {
+type VideoProps = {
+  userId?: string;
+  task: Task;
+  budgetMinutes: number;
+  schedule?: DailySchedule;
+  language?: 'en' | 'zh' | 'mixed';
+  onScheduleVideo?: (video: VerifiedVideo, replace: boolean) => void;
+};
+
+type PanelProps = VideoProps & { completed?: boolean };
+
+export function YouTubeResources(props: PanelProps) {
+  // Settlement changes the daily budget. Retire the lesson lookup before it can trigger a second search.
+  return <VideoPanel key={JSON.stringify([props.userId, props.task.id, !!props.completed])} {...props}/>;
+}
+
+function VideoPanel({ completed, ...props }: PanelProps) {
+  const [open, setOpen] = useState(!completed);
+  return <section className="youtube-resources" aria-label="本任务视频资源">
+    <header>
+      <span><Video size={16} aria-hidden="true"/> {completed ? '复习视频' : '任务视频情报'}</span>
+      {completed
+        ? <button type="button" className="secondary-button" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+          {open ? '收起复习视频' : '查找复习视频'}
+        </button>
+        : <small>只在本任务内检索 · 不自动播放</small>}
+    </header>
+    {open && <VideoResults {...props}/>}
+  </section>;
+}
+
+function VideoResults({ userId, task, budgetMinutes, schedule, language = 'mixed', onScheduleVideo }: VideoProps) {
   const [result, setResult] = useState<YouTubeSearchResult>();
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const usedMinutes = schedule?.items.reduce((sum, item) => sum + item.minutes, 0) ?? 0;
@@ -31,8 +62,7 @@ export function YouTubeResources({ userId, task, budgetMinutes, schedule, langua
 
   const fallbackQuery = `${task.title} ${language === 'zh' ? '中文' : language === 'en' ? 'beginner tutorial' : 'tutorial'}`;
   const fallbackUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(fallbackQuery)}`;
-  return <section className="youtube-resources" aria-label="本任务视频资源">
-    <header><span><Video size={16} aria-hidden="true"/> 任务视频情报</span><small>只在本任务内检索 · 不自动播放</small></header>
+  return <>
     <p>建议看前：先读本任务目标。视频时间计入 {budgetMinutes} 分钟{schedule ? '今日总' : '可用'}预算，剩余 {Math.max(0, budgetMinutes - usedMinutes)} 分钟；可显式替换本任务讲解，必做练习和复习会保留。看完仍需完成独立练习。</p>
     {status === 'loading' && <div role="status">正在检索并核验候选视频元数据…</div>}
     {status === 'error' && <div className="youtube-fallback"><p>视频检索请求失败；没有视频被标记为已核验。</p><a href={fallbackUrl} target="_blank" rel="noopener noreferrer">搜索：{fallbackQuery}<ExternalLink size={13}/></a></div>}
@@ -52,5 +82,5 @@ export function YouTubeResources({ userId, task, budgetMinutes, schedule, langua
       <div className="youtube-after"><strong>看完后：</strong>合上视频，不照抄步骤；先预测结果，再独立完成“{task.acceptance}”。</div>
       <a className="youtube-search-link" href={isSafeYouTubeUrl(result.searchUrl) ? result.searchUrl : fallbackUrl} target="_blank" rel="noopener noreferrer">{result.videos.length ? '更多搜索结果' : `搜索：${result.query}`} <ExternalLink size={13}/></a>
     </>}
-  </section>;
+  </>;
 }

@@ -200,6 +200,7 @@ describe('NumPy learning flow in the interface', () => {
     expect(screen.getByText(/这不是 AI 掌握度/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '结算任务与奖励' }));
     await waitFor(() => expect(screen.getByText(/成果已保存 · 由你自行完成/)).toBeTruthy());
+    expect(screen.getByRole('button', { name: '查找复习视频' }).getAttribute('aria-expanded')).toBe('false');
     expect(window.localStorage.getItem('ninegrid.learning.v1')).toContain(evidence);
     await waitFor(() => expect(window.localStorage.getItem('ninegrid.learning.v1')).toContain(evidence));
     fireEvent.click(within(screen.getByRole('navigation', { name: '主导航' })).getByRole('button', { name: '今日节目表' }));

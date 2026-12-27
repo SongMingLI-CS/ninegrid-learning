@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { createElement } from 'react';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DailySchedule, LearningState, ScheduleItem } from '../shared/types';
 import type { VerifiedVideo } from '../server/youtube';
@@ -127,6 +127,56 @@ describe('video integration props', () => {
     render(createElement(TodaySchedule, { schedule, tasks: [task], progress: {}, reviews: [], budgetMinutes: 40, onStart: vi.fn(), onGenerate: vi.fn(), onAdjust: vi.fn() }));
     expect(screen.queryByRole('link')).toBeNull();
     expect(screen.queryByRole('button', { name: `开始${task.title}` })).toBeNull();
+  });
+  it('does not start another lookup when settlement changes the remaining lesson budget', async () => {
+    const lookups: number[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/status') return Response.json({ accounts: false });
+      lookups.push(JSON.parse(String(init?.body)).budgetMinutes);
+      return Response.json({ videos: [video], notice: 'Metadata only' });
+    }));
+    const view = render(createElement(YouTubeResources, { task, budgetMinutes: 40, schedule: plan() }));
+    await screen.findByText(video.title);
+    expect(lookups).toEqual([20]);
+    const after = { task, budgetMinutes: 40, schedule: plan([review]), completed: true };
+    view.rerender(createElement(YouTubeResources, after));
+    expect(lookups).toEqual([20]);
+    expect(screen.queryByText(video.title)).toBeNull();
+    const toggle = screen.getByRole('button', { name: '查找复习视频' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(toggle);
+    await screen.findByText(video.title);
+    expect(lookups).toEqual([20, 35]);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    fireEvent.click(screen.getByRole('button', { name: '收起复习视频' }));
+    expect(screen.queryByText(video.title)).toBeNull();
+    expect(lookups).toEqual([20, 35]);
+  });
+
+  it('cancels pending video lookups and keeps the completed-task panel closed across task and account changes', async () => {
+    const requests: AbortSignal[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/status') return Response.json({ accounts: false });
+      requests.push(init!.signal!);
+      return new Promise<Response>((_, reject) => init!.signal!.addEventListener('abort', () => reject(new DOMException('Cancelled', 'AbortError'))));
+    }));
+    const props = { task, budgetMinutes: 40, userId: 'first' };
+    const view = render(createElement(YouTubeResources, props));
+    await waitFor(() => expect(requests).toHaveLength(1));
+    const done = { ...props, completed: true };
+    view.rerender(createElement(YouTubeResources, done));
+    expect(requests[0].aborted).toBe(true);
+    expect(requests).toHaveLength(1);
+    for (const next of [{ ...done, userId: 'second' }, { ...done, userId: 'second', task: { ...task, id: 'different' } }]) {
+      fireEvent.click(screen.getByRole('button', { name: '查找复习视频' }));
+      const pending = requests.at(-1)!;
+      expect(pending.aborted).toBe(false);
+      view.rerender(createElement(YouTubeResources, next));
+      expect(pending.aborted).toBe(true);
+      expect(screen.getByRole('button', { name: '查找复习视频' }).getAttribute('aria-expanded')).toBe('false');
+    }
+    expect(requests).toHaveLength(3);
+    expect(screen.queryByText(/视频检索请求失败/)).toBeNull();
   });
   it('YouTubeResources offers explicit replacement at full budget and suppresses unsafe API links', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => new Response(JSON.stringify(String(input) === '/api/status' ? { accounts: false } : { status: 'metadata-verified', query: 'shape', searchUrl: 'javascript:alert(1)', videos: [video, { ...video, videoId: 'lmnopqrstuv', title: 'Unsafe video', watchUrl: 'https://youtube.com.evil.test/' }], notice: 'Metadata only' }), { status: 200 })));
