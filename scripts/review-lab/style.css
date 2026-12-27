@@ -97,3 +97,12 @@ details p { margin-block: 8px; }
   .mast strong { font-size: 13px; }
   .choices { gap: 5px; }
 }
+
+.billing-mode { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+.billing-mode button { flex: 1; max-width: 160px; }
+.hour-help { margin-bottom: 16px; }
+.hour-result { flex-wrap: wrap; margin-bottom: 12px; }
+.hour-table { width: 100%; border-collapse: collapse; table-layout: fixed; margin: 10px 0 16px; }
+.hour-table th, .hour-table td { padding: 8px 4px; border-bottom: 1px solid var(--line); text-align: right; font-variant-numeric: tabular-nums; }
+.hour-table th:first-child { text-align: left; }
+.hour-table thead th { font-size: 14px; color: var(--muted); }

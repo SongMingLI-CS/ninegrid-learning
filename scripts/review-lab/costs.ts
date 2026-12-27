@@ -51,16 +51,16 @@ export function identifier(value: string) {
   if (!/^[\w\u4e00-\u9fff][\w\u4e00-\u9fff.:/-]{0,99}$/.test(value)) throw Error('编号或版本不合规，请使用脱敏的短标识');
   return value;
 }
-function count(value: string) {
+export function count(value: string) {
   if (!/^(0|[1-9]\d{0,14})$/.test(value)) throw Error('数量应填写非负整数');
   return BigInt(value);
 }
-function decimal(value: string, digits = 12) {
+export function decimal(value: string, digits = 12) {
   const [whole, fraction = ''] = value.split('.');
   if (!/^(0|[1-9]\d{0,14})(\.\d+)?$/.test(value) || fraction.length > digits) throw Error('金额或费率格式错误，最多 ' + digits + ' 位小数');
   return BigInt(whole + fraction.padEnd(digits, '0'));
 }
-function money(total: bigint) {
+export function money(total: bigint) {
   const s = total.toString().padStart(13, '0');
   return (s.slice(0, -12) + '.' + s.slice(-12)).replace(/\.?0+$/, '');
 }

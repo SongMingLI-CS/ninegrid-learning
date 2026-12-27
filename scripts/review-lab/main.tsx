@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import samples from './samples.json';
 import { compare, assess, dataset, empty, filled, makeSheet, readSheet, verdicts, type Sheet, type Decisions } from './ratings';
 import { audit, encode, headers } from './costs';
+import { auditHour, hourHeaders } from './hourly';
 
 function download(filename: string, value: unknown) {
   const csv = filename.endsWith('.csv');
@@ -200,38 +201,91 @@ function Comparison() {
   </>;
 }
 
-const blanks = { attempts:'', invoice:'', rates:'' };
-const forms = [
-  ['attempts','用量记录'],['invoice','独立账单'],['rates','费率'],
+const blanks = { attempts:'', invoice:'', rates:'', usage:'', cost:'' };
+const inputs = [
+  ['attempts','用量记录'],['rates','费率'],
 ] as const;
+const invoiceForm = ['invoice','独立账单'] as const;
+const itemForms = [...inputs,invoiceForm] as const;
+const hourForms = [...inputs,['usage','平台用量'],['cost','平台费用']] as const;
+const columns = { ...headers, ...hourHeaders };
+
+function HourlySummary({ files, budget, limit }: {
+  files: Record<keyof typeof blanks,string | null>; budget: string; limit: string;
+}) {
+  const { attempts, rates, usage, cost } = files;
+  if (!attempts || !rates || !usage || !cost) {
+    const missing = hourForms.filter(([k])=>!files[k]).map(([,label])=>label);
+    return <p className="panel muted" role="status">待导入　{missing.join('、')}</p>;
+  }
+  const { value:h, error } = attempt(()=>auditHour({ attempts,rates,usage,cost },budget,limit));
+  if (!h) return <p role="alert" className="error panel">{error}</p>;
+  const note = '按小时比对导入记录。请确认该时段和模型仅包含本批请求。没有核实单笔实付，不分摊费用。';
+  return <section className="panel">
+    <div className="bar hour-result">
+      <h3 role="status">{h.state === 'matched' ? '小时汇总一致' : '小时汇总有差异'}</h3>
+      <button className="primary" onClick={()=>download('小时核对报告.json',{ ...h,note })}>导出小时报告</button>
+    </div>
+    <p>{h.model}　·　{h.currency}　·　{h.batch}</p>
+    <small>{h.start} 至 {h.end}</small>
+    <div className="totals">
+      <div>本地逐笔核算<b>{h.estimated}</b></div><div>平台付费汇总<b>{h.billed}</b></div>
+      <div>平台用量按单价计算<b>{h.pricedUsage}</b></div><div>实付减本地核算<b>{h.difference}</b></div>
+    </div>
+    <table className="hour-table">
+      <thead><tr><th>计量项</th><th>本地</th><th>平台</th></tr></thead>
+      <tbody>{([['calls','请求次数'],['miss','普通输入'],['hit','缓存命中'],['output','输出']] as const)
+        .map(([k,label])=><tr key={k}><th scope="row">{label}</th><td>{h.local[k]}</td><td>{h.provider[k] ?? '未单列'}</td></tr>)}</tbody>
+    </table>
+    {!!h.issues.length && <p role="alert" className="error">{h.issues.join('。')}</p>}
+    {h.atLimit && <p className="error" role="alert">
+      {[h.callsReached && '外呼次数',h.budgetReached && '金额'].filter(Boolean).join('、')}已达到或超过所填上限，请停止并核查。
+    </p>}
+    <p className="muted">重试 {h.retries} 次 · 本地拦截 {h.blocked} 次。{note}</p>
+  </section>;
+}
+
 function Billing() {
+  const [hourly,setHourly] = useState(() => location.hash === '#hourly');
+  const forms = [...hourForms,invoiceForm] as const;
   const [files,setFiles] = useState<Record<keyof typeof blanks, string | null>>(blanks);
   const [budget,setBudget] = useState('');
   const [limit,setLimit] = useState('');
   const [epoch,setEpoch] = useState(0);
-  const checked = attempt(() => audit(files.attempts || encode(headers.attempts,[]),files.invoice || encode(headers.invoice,[]),
+  const checked = attempt(() => hourly ? undefined : audit(files.attempts || encode(headers.attempts,[]),files.invoice || encode(headers.invoice,[]),
     files.rates || encode(headers.rates,[]),budget.trim(),limit.trim()));
-  const a = Object.values(files).includes(null) ? undefined : checked.value;
+  const a = itemForms.some(([k])=>files[k] === null) ? undefined : checked.value;
   return <>
-    <header><div><h2>费用核对</h2><p>逐笔核对脱敏记录和独立账单。按同一批号、同一币种导入 UTF-8 CSV。</p></div>
+    <header><div><h2>费用核对</h2><p>按同一批号和币种导入脱敏 UTF-8 CSV。</p></div>
       <button onClick={() => { setFiles(blanks); setBudget(''); setLimit(''); setEpoch(n => n+1); }}>清空本页</button></header>
     <section className="panel">
-      <div className="files">{forms.map(([k,label]) => <div key={k + epoch}>
+      <div className="billing-mode" role="group" aria-label="账单类型">
+        <button aria-pressed={!hourly} onClick={()=>setHourly(false)}>逐笔账单</button>
+        <button aria-pressed={hourly} onClick={()=>setHourly(true)}>小时汇总</button>
+      </div>
+      {hourly && <p className="muted hour-help">仅用于同一模型、同一费率且没有其他请求混入的一小时。先按模板删除账号、密钥、项目等列，只保留汇总数据。请勿上传原始导出包。</p>}
+      <div className="files">{forms.map(([k,label]) => <div key={k + epoch} hidden={k === 'invoice' ? hourly : !hourly && (k === 'usage' || k === 'cost')}>
         <Upload label={label + ' CSV'} onRead={v => setFiles(prev => ({ ...prev, [k]:v }))}
           onClear={() => setFiles(prev => ({ ...prev, [k]:null }))}/>
-        <button className="link" onClick={() => download(label + '模板.csv',encode(headers[k],[]))}>下载{label}模板</button>
+        <button className="link" onClick={() => download(label + '模板.csv',encode(columns[k],[]))}>下载{label}模板</button>
       </div>)}</div>
       <div className="files limits">
         <label>金额上限<input inputMode="decimal" placeholder="未填则不判断" value={budget} onChange={e => setBudget(e.target.value)}/></label>
         <label>外呼次数上限<input inputMode="numeric" placeholder="未填则不判断" value={limit} onChange={e => setLimit(e.target.value)}/></label>
       </div>
       <details><summary>如何填写与核算</summary>
+        {hourly && <>
+          <p>用量记录与费率沿用原模板。平台用量和费用表使用相同模型与整点起止时间，保留时区。费用表仅接受一条 Paid 记录。</p>
+          <p>平台用量需含 request_count、input_cache_miss_tokens、output_tokens。命中缓存时还需 input_cache_hit_tokens。每类一行，price 按单个 token 填写，请求次数的单价可留空。</p>
+          <p>若同一时段混有其他批次、跨小时请求、赠送金、折扣或单独收取的请求费，请另查明细。小时汇总无法核实每笔实付。</p>
+        </>}
         <p>同一批次、样本从尝试 1 开始，重试另起一行并递增编号。逐行填写独立证据编号。模型及费率版本须与对应表一致。</p>
         <p>使用“外呼”或“本地拦截”，结果状态填 received、refused、unknown、pending 或 blocked。是否重试、用量是否确认填“是”或“否”。时间采用 UTC，例如 2026-01-01T00:00:00Z。</p>
         <p>费率输入口径填“含缓存”或“不含缓存”。含缓存时从输入总量扣除缓存量再算普通输入费。其余三项分别按缓存、输出及其他单位计算。前三项单价按每百万单位，其他按单个单位。已确认无用量才填 0。</p>
         <p>精确比较到万亿分之一，不代做税费、折扣或账单舍入。费率、金额或用量不明时留空核查。每个文件最大 2 MB、5000 行。</p>
       </details>
     </section>
+    {hourly && <HourlySummary files={files} budget={budget.trim()} limit={limit.trim()}/>}
     {checked.error && <p role="alert" className="error panel">{checked.error}</p>}
     {a && <section className="panel">
       <div className="bar"><h3 role="status">{{empty:'等待导入',matched:'已导入明细一致',blocked:'仅有本地拦截',review:'存在待核记录'}[a.state]}</h3>
@@ -255,7 +309,7 @@ function Billing() {
 }
 
 function App() {
-  const [tab,setTab] = useState(0);
+  const [tab,setTab] = useState(() => location.hash === '#hourly' ? 2 : 0);
   return <main>
     <div className="mast"><h1><i aria-hidden="true">九</i> 九格行动 <span>本地复核台</span></h1><strong>全程离线</strong></div>
     <nav aria-label="复核步骤">{['独立盲评','双人复核','费用核对'].map((label,i) =>
@@ -264,7 +318,7 @@ function App() {
     <div hidden={tab !== 0}><Ballot/></div>
     <div hidden={tab !== 1}><Comparison/></div>
     <div hidden={tab !== 2}><Billing/></div>
-    <footer>NumPy 合成样本 · {dataset}　 /　未连接模型或账单服务</footer>
+    <footer>{tab === 2 ? '仅核对本页导入的记录' : 'NumPy 合成样本 · ' + dataset}　 /　未连接模型或账单服务</footer>
   </main>;
 }
 
