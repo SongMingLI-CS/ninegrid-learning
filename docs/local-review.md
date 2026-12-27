@@ -22,3 +22,17 @@
 - **费率**按版本和模型匹配。普通输入、缓存、输出按每百万计价，最多 6 位小数。其他费用按单个单位，最多 12 位小数。“含缓存”会先从输入总量减去缓存量，“不含缓存”则直接按输入量核算普通费用。金额精确到小数点后 12 位，不转换币种或猜测税费、折扣、账单舍入规则。
 
 上限可留空。任一已知小计或外呼次数达到所填上限时会提示。缺项或差异需要逐笔核查。已知小计只覆盖导入的可计算记录，不能说明总费用或剩余额度。上限在本页只用于事后核对，不能控制其他系统发出请求。
+
+## 本地模型评分对照
+
+运行 `npm run build:review` 也会生成 `dist-review/report.html`。这个独立页面接受已有的脱敏测试记录。打开后导入 UTF-8 JSON，最大 4 MB。切换提示词、题组和调用路径可查看同一题的原答、反馈、批注及原始输出。更换文件会清除旧结果。导出的 JSON 含有输入与响应原文，请只用合成材料，并与独立评审者隔离。
+
+记录格式为 `ninegrid-benchmark-1`。可参考 [最小合成示例](../tests/benchmark.test.ts) 和 [格式与核对规则](../scripts/review-lab/benchmark.ts)。
+
+- 顶层填写 format、基线提交 revision、model、权重摘要 weights、方案摘要 protocol、设置说明 settings、questions 和 versions。摘要为小写 SHA-256。预设参考只供对照，不能充当独立人评。
+- 每个 question 含 id、group、topic、task、answer、expected 和 check。expected 取“通过”“需补证”或“关键错误”。每个版本含 id、label、systemHash 和 batches。不同版本必须覆盖完全相同的题目和路径。
+- 每批按单并发顺序记录 id、group、轨迹摘要 trace、服务计数 before 和 after、应用汇总 api 及逐次 rows。计数按输入、输出、缓存的顺序填写，限无缓存测量。api 为应用调用数、输入、输出。
+- 每行含 id、source、http、ms、start、stop、raw、reply、db、before、after、promptHash、responseHash、note、unsupported 和 actionable。start 为 UTC 时间，raw 为模型返回的文本，stop 为停止原因。reply 采用三项计数，db 为应用入库的输入和输出。后两项布尔标注未知时填 null。
+- app 对应应用评分。有效结构为 200，截断或无效结构为 502，实际用量照计。direct 仅供应用 400 拦截后的单独补测，db 必须为 null。服务计数前后需连续，逐次差值必须等于回包用量。每批应用汇总必须与数据库相符。
+
+页面核对文件内部一致性，无法验证来源或金额。无服务商账单时不要填零，正式费用另用复核台核对。
