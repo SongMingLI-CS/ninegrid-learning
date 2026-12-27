@@ -235,6 +235,64 @@ describe('NumPy learning flow in the interface', () => {
     expect(screen.getByRole('button', { name: '收起已完成' })).toBeTruthy();
   });
 
+  it('keeps the draft editable when the server asks for reasoning, without triggering adaptation', async () => {
+    const submitted = '我填入了题目所求的所有数值，当前这份结果还缺少计算过程。';
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/status') return Response.json({ configured: true, accounts: false });
+      if (String(input) === '/api/evaluate') return Response.json({ code: 'REASONING_REQUIRED' }, { status: 422 });
+      return Response.json({}, { status: 503 });
+    }));
+    render(<App/>);
+    await screen.findByRole('heading', { name: 'NumPy 数据准备行动' });
+    fireEvent.click(within(screen.getByRole('navigation', { name: '主导航' })).getByRole('button', { name: '课程总览' }));
+    openFirstNumpyTask();
+    const field = screen.getByRole<HTMLTextAreaElement>('textbox', { name: '学习答案与成果' });
+    fireEvent.change(field, { target: { value: submitted } });
+    fireEvent.click(screen.getByRole('button', { name: '提交给 AI 核验' }));
+    await screen.findByText('请补充推理依据');
+    expect(field.value).toBe(submitted);
+    expect(field.disabled).toBe(false);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '结算任务与奖励' }).disabled).toBe(true);
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url) === '/api/adapt')).toBe(false);
+    expect(screen.queryByText(/检查 API Key 与网络连接/)).toBeNull();
+  });
+
+  it('keeps a result-only draft editable, then allows an explained correction at the original threshold', async () => {
+    const attempts: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/status') return Response.json({ configured: true, accounts: false });
+      if (String(input) === '/api/evaluate') {
+        attempts.push(JSON.parse(String(init?.body)).evidence);
+        return Response.json({ verification: 'ai', evaluation: {
+          passed: true, score: 70, feedback: '解释已给出。', gaps: [], nextStep: '继续练习。',
+        } });
+      }
+      return Response.json({}, { status: 503 });
+    }));
+    render(<App/>);
+    await screen.findByRole('heading', { name: 'NumPy 数据准备行动' });
+    fireEvent.click(within(screen.getByRole('navigation', { name: '主导航' })).getByRole('button', { name: '课程总览' }));
+    openFirstNumpyTask();
+    const original = '我填写的两个结果依次是形状 (3,2)，以及取出的数值 8。';
+    const answer = screen.getByRole<HTMLTextAreaElement>('textbox', { name: '学习答案与成果' });
+    const verify = screen.getByRole<HTMLButtonElement>('button', { name: '提交给 AI 核验' });
+    fireEvent.change(answer, { target: { value: original } });
+    expect(verify.disabled).toBe(true);
+    expect(screen.getByText(/请保留结果/)).toBeTruthy();
+    expect(answer.value).toBe(original);
+    expect(answer.disabled).toBe(false);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '我已独立完成 · 自评' }).disabled).toBe(false);
+    expect(attempts).toEqual([]);
+    const corrected = original + '转置交换行和列，新表第三行第一项来自原表第一行第三项。';
+    fireEvent.change(answer, { target: { value: corrected } });
+    expect(verify.disabled).toBe(false);
+    expect(screen.queryByText(/请保留结果/)).toBeNull();
+    fireEvent.click(verify);
+    await screen.findAllByText('解释已给出。');
+    expect(attempts).toEqual([corrected]);
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url) === '/api/adapt')).toBe(false);
+  });
+
   it('allows a self-completed task to keep its evidence and upgrade to AI verification once', async () => {
     let evaluationCalls = 0;
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {

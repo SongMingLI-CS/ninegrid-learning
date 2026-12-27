@@ -1,3 +1,4 @@
+import { assessmentEvidence, needsReasoning, reasoningRequired } from '../../shared/assessment';
 import type { Campaign, CampaignSnapshot, DailySchedule, Evaluation, LearningState, LessonContent, RewardBundle, Task, TaskAttempt, TaskProgress } from '../../shared/types';
 import { evaluationSchema, lessonContentSchema } from '../../shared/schema';
 import { BRANCH_CHAIN_COMPLETION_COINS, chainCompletionCoins, LEARNING_COIN_RATE_PER_MINUTE, STAGE_COMPLETION_COINS, VERIFIED_SEASON_COMPLETION_COINS } from '../../shared/economy';
@@ -147,7 +148,7 @@ function clearEvaluation(progress: TaskProgress): TaskProgress {
   return rest;
 }
 function evaluationMatchesCurrentEvidence(progress: TaskProgress): boolean {
-  const current = [progress.evidence, progress.supplementalEvidence?.trim() ? `补充证据：\n${progress.supplementalEvidence}` : ''].filter(Boolean).join('\n\n');
+  const current = assessmentEvidence(progress);
   return progress.evaluationEvidence === current;
 }
 function timestamp(now: Date): string {
@@ -197,7 +198,7 @@ export function setEvaluation(state: LearningState, taskId: string, evaluation: 
   const [, progress] = taskAndProgress(state, taskId);
   if (progress.status === 'completed' && !(source === 'ai' && progress.verification === 'self')) assertEditable(progress);
   if (progress.status === 'completed' && source !== 'ai') throw new Error('已自行完成的任务只能追加 AI 核验');
-  const evidence = [progress.evidence, progress.supplementalEvidence?.trim() ? `补充证据：\n${progress.supplementalEvidence}` : ''].filter(Boolean).join('\n\n');
+  const evidence = assessmentEvidence(progress);
   if (progress.status === 'completed') return replaceProgress(state, taskId, { ...progress, evaluation: evaluationSchema.parse(evaluation), evaluationSource: source, evaluationEvidence: evidence });
   return replaceProgress(state, taskId, { ...clearEvaluation(progress), evaluation: evaluationSchema.parse(evaluation), evaluationSource: source, evaluationEvidence: evidence });
 }
@@ -211,6 +212,10 @@ export function markSelfChecked(state: LearningState, taskId: string): LearningS
 
 export function completeTask(state: LearningState, taskId: string, verification: 'self' | 'ai', now = new Date()): LearningState {
   const [task, progress] = taskAndProgress(state, taskId);
+  if (verification === 'ai' && !(progress.status === 'completed' && progress.verification === 'ai')
+      && needsReasoning(task, assessmentEvidence(progress))) {
+    throw new Error(reasoningRequired.error);
+  }
   if (progress.status === 'completed') {
     if (progress.verification !== 'self' || verification !== 'ai' || !progress.evaluation?.passed || progress.evaluation.score < 70 || progress.evaluationSource !== 'ai' || !evaluationMatchesCurrentEvidence(progress)) return state;
     let promoted = replaceProgress(state, taskId, { ...progress, verification: 'ai' });

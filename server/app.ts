@@ -1,3 +1,4 @@
+import { needsReasoning, reasoningRequired } from '../shared/assessment';
 import { createProviderUsage, type ProviderLimits } from './providerUsage';
 import { requestProvider } from './providerClient';
 import { claimChallenge, settleChallenge } from './challengeEvaluation';
@@ -578,6 +579,7 @@ export function createApp(options: Options = {}) {
     try { result = await claimChallenge(pool, runId, req.session.userId!, evidence); }
     catch { sendError(res, 500, 'CHALLENGE_UNAVAILABLE'); return; }
     if (result.kind === 'blocked') {
+      if (result.code === reasoningRequired.code) { res.status(422).json(reasoningRequired); return; }
       if (result.code === 'EVALUATION_IN_PROGRESS') res.status(409).json({ error: result.code });
       else sendError(res, result.code === 'CHALLENGE_NOT_FOUND' ? 404 : 409, result.code);
       return;
@@ -627,6 +629,10 @@ export function createApp(options: Options = {}) {
       if (taskEvidence(season, task.id) !== body.evidence) { res.status(409).json({ error: 'EVIDENCE_NOT_SYNCED' }); return; }
     } else task = parsedTask.data as Task;
     const evidence = body.evidence;
+    if (needsReasoning(task, evidence)) {
+      res.status(422).json(reasoningRequired);
+      return;
+    }
     const output = await askDeepSeek(req, res,
       'You are a rigorous learning assessor. Return one JSON Evaluation object with passed:boolean, score:integer 0..100, feedback:string, gaps:string[], nextStep:string. Judge only the evidence against every objective and acceptance criteria. A pass requires concrete, relevant evidence and score >=70. Do not pass vague claims, copied claims without demonstrated understanding, or empty accomplishments. Score honestly. Output JSON only.',
       { task, evidence, verificationSource: 'ai' });

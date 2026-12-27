@@ -29,6 +29,21 @@ function done(state: LearningState, id: string) { return completeTask(ready(stat
 afterEach(() => { vi.unstubAllGlobals(); setStorageScope(); });
 
 describe('progression and verification', () => {
+  it('requires reasoning before redeeming a prior pass but keeps self-checks and completed records', () => {
+    const original = '我的答案为形状 (2,3)，数组结果为 [[1,2,9],[3,4,8]]。';
+    const state = setEvidence(ready(fresh(), 'a'), 'a', original);
+    const old = setEvaluation(state, 'a', { ...PASS, score: 85 });
+    expect(() => completeTask(old, 'a', 'ai', NOW)).toThrow(/说明理由/);
+    const self = completeTask(markSelfChecked(state, 'a'), 'a', 'self', NOW);
+    expect(self.progress.a.verification).toBe('self');
+    expect(() => completeTask(setEvaluation(self, 'a', PASS), 'a', 'ai', NOW)).toThrow(/说明理由/);
+    const explained = setSupplementalEvidence(self, 'a', '保留行数，第二张表接在每一行右边。');
+    const verified = completeTask(setEvaluation(explained, 'a', PASS), 'a', 'ai', NOW);
+    expect(verified.progress.a).toMatchObject({ verification: 'ai', evidence: original });
+    expect(completeTask(verified, 'a', 'ai', NOW)).toBe(verified);
+    expect(verified.rewardLedger?.filter(row => row.kind === 'mission')).toHaveLength(1);
+  });
+
   it('allows a self-check after feedback without a dangling AI source', () => {
     const graded = setEvaluation(ready(fresh(), 'a'), 'a', { ...PASS, passed: false, score: 65 });
     const checked = markSelfChecked(graded, 'a');

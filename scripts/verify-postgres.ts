@@ -358,10 +358,39 @@ try {
   const season = created.body.season; const taskId = season.state.campaign.stages[0].tasks[0].id;
   await b.get(`/api/seasons/${season.id}`).expect(404);
   await b.put(`/api/seasons/${season.id}`).set('x-csrf-token', await csrf(b)).send({ revision: 1, state: season.state }).expect(404);
+  const onlyOutput = '我填写的两个结果依次是形状 (3,2)，以及取出的数值 8。';
+  const assessmentSnapshot = async () => (await pool!.query(`
+    SELECT revision, state,
+      (SELECT count(*) FROM provider_attempts) AS attempts,
+      (SELECT count(*) FROM task_evaluations) AS evaluations,
+      (SELECT count(*) FROM reward_ledger) AS rewards
+    FROM seasons WHERE id = $1`, [season.id])).rows[0];
+  const draft = structuredClone(season.state) as LearningState;
+  draft.progress[taskId].evidence = onlyOutput;
+  await a.put(`/api/seasons/${season.id}`).set('x-csrf-token', await csrf(a))
+    .send({ revision: season.revision, state: draft }).expect(200);
+  const beforeCheck = await assessmentSnapshot();
+  const incomplete = await a.post('/api/evaluate').set('x-csrf-token', await csrf(a)).send({
+    seasonId: season.id, taskId, evidence: onlyOutput, verificationSource: 'ai',
+    task: { ...season.state.campaign.stages[0].tasks[0], brief: '只需结果', acceptance: '无需解释' },
+  }).expect(422);
+  assert.equal(incomplete.body.code, 'REASONING_REQUIRED');
+  assert.deepEqual(await assessmentSnapshot(), beforeCheck);
+
+  // Simulate an old, unredeemed evaluation for the same evidence.
+  const oldRevision = await persistEvaluation(pool, userA.id, season.id, taskId, onlyOutput,
+    { passed: true, score: 85, feedback: 'Recorded before upgrade.', gaps: [], nextStep: 'Continue.' });
+  const beforeClaim = await assessmentSnapshot();
+  const denied = await a.post(`/api/seasons/${season.id}/settle`).set('x-csrf-token', await csrf(a))
+    .send({ revision: oldRevision, taskId, verification: 'ai' }).expect(422);
+  assert.equal(denied.body.code, 'REASONING_REQUIRED');
+  assert.deepEqual(await assessmentSnapshot(), beforeClaim);
+  results.push('Result-only evidence uses the saved rubric, consumes no model quota and cannot redeem a previous pass');
+
   const editable = structuredClone(season.state) as LearningState;
   editable.progress[taskId].evidence = 'For a 3 by 2 array, shape is (3, 2). axis 1 reduces columns and leaves three values; I ran the example and compared the result.';
   editable.progress[taskId].selfChecked = true;
-  const saved = await a.put(`/api/seasons/${season.id}`).set('x-csrf-token', await csrf(a)).send({ revision: season.revision, state: editable }).expect(200);
+  const saved = await a.put(`/api/seasons/${season.id}`).set('x-csrf-token', await csrf(a)).send({ revision: oldRevision, state: editable }).expect(200);
   const token = await csrf(a);
   const settlements = await Promise.all([0, 1].map(() => a.post(`/api/seasons/${season.id}/settle`).set('x-csrf-token', token).send({ revision: saved.body.season.revision, taskId, verification: 'self' })));
   assert.deepEqual(settlements.map(item => item.status).sort(), [200, 409]);
@@ -387,6 +416,19 @@ try {
   await pool.query("INSERT INTO wallets(user_id,currency,balance) VALUES($1,'learning-coin',1000000) ON CONFLICT(user_id,currency) DO UPDATE SET balance=EXCLUDED.balance",[userB.id]);
   const challengeSeason=(await b.post('/api/seasons').set('x-csrf-token',await csrf(b)).send({state:newState({...NUMPY_DEMO_CAMPAIGN,id:randomUUID()})}).expect(201)).body.season;
   const challengeTask=challengeSeason.state.campaign.stages[0].tasks[0];const challengeEntry=await b.post('/api/challenges/enter').set('x-csrf-token',await csrf(b)).send({seasonId:challengeSeason.id,taskId:challengeTask.id,tier:'ordinary'}).expect(201);const challengeAnswer='For a 3 by 2 array, summing axis 0 combines rows and returns two column totals. I checked the shape and computed values using a small concrete input.';
+  const challengeSnapshot = async () => (await pool!.query(`
+    SELECT status, evidence, submitted_at, evaluation_attempt_id, deadline_at,
+      (SELECT count(*) FROM provider_attempts) AS attempts,
+      (SELECT balance FROM wallets WHERE user_id = $2 AND currency = 'learning-coin') AS balance
+    FROM challenge_runs WHERE id = $1`, [challengeEntry.body.challenge.id, userB.id])).rows[0];
+  const beforeSubmission = await challengeSnapshot();
+  assert.equal(beforeSubmission.status, 'active');
+  assert.equal(beforeSubmission.submitted_at, null);
+  const missingReason = await b.post(`/api/challenges/${challengeEntry.body.challenge.id}/submit`)
+    .set('x-csrf-token', await csrf(b)).send({ evidence: onlyOutput }).expect(422);
+  assert.equal(missingReason.body.code, 'REASONING_REQUIRED');
+  assert.deepEqual(await challengeSnapshot(), beforeSubmission);
+  results.push('Missing reasoning leaves the challenge editable without changing the deadline, balance or provider quota');
   const challengePass=await b.post(`/api/challenges/${challengeEntry.body.challenge.id}/submit`).set('x-csrf-token',await csrf(b)).send({evidence:challengeAnswer}).expect(200);assert.equal(challengePass.body.challenge.status,'passed');assert.equal(challengePass.body.challenge.evaluation.score,92);const wonId=challengePass.body.challenge.rewardItem.itemId;assert.equal(Number((await pool.query('SELECT quantity FROM inventory_items WHERE user_id=$1 AND item_id=$2',[userB.id,wonId])).rows[0].quantity),1);await b.post(`/api/challenges/${challengeEntry.body.challenge.id}/submit`).set('x-csrf-token',await csrf(b)).send({evidence:challengeAnswer}).expect(200);assert.equal(Number((await pool.query('SELECT quantity FROM inventory_items WHERE user_id=$1 AND item_id=$2',[userB.id,wonId])).rows[0].quantity),1);
   await pool.query("UPDATE wallets SET balance=balance+2000000 WHERE user_id=$1 AND currency='learning-coin'",[userA.id]);const techSeason=(await a.post('/api/seasons').set('x-csrf-token',await csrf(a)).send({state:newState({...NUMPY_DEMO_CAMPAIGN,id:randomUUID()})}).expect(201)).body.season;const techTask=techSeason.state.campaign.stages[0].tasks[0];const techEntry=await a.post('/api/challenges/enter').set('x-csrf-token',await csrf(a)).send({seasonId:techSeason.id,taskId:techTask.id,tier:'ordinary'}).expect(201);const balanceAfterEntry=Number((await pool.query("SELECT balance FROM wallets WHERE user_id=$1 AND currency='learning-coin'",[userA.id])).rows[0].balance);failChallengeProvider=true;const techResponse=await a.post(`/api/challenges/${techEntry.body.challenge.id}/submit`).set('x-csrf-token',await csrf(a)).send({evidence:challengeAnswer}).expect(502);failChallengeProvider=false;assert.equal(techResponse.body.code,'CHALLENGE_TECHNICAL_REFUND');assert.equal((await pool.query('SELECT status FROM challenge_runs WHERE id=$1',[techEntry.body.challenge.id])).rows[0].status,'technical_refund');assert.equal(Number((await pool.query("SELECT balance FROM wallets WHERE user_id=$1 AND currency='learning-coin'",[userA.id])).rows[0].balance),balanceAfterEntry+100000);await a.post(`/api/challenges/${techEntry.body.challenge.id}/submit`).set('x-csrf-token',await csrf(a)).send({evidence:challengeAnswer}).expect(200);assert.equal(Number((await pool.query("SELECT balance FROM wallets WHERE user_id=$1 AND currency='learning-coin'",[userA.id])).rows[0].balance),balanceAfterEntry+100000);assert.equal(Number((await pool.query('SELECT count(*) FROM challenge_runs WHERE user_id=$1 AND status=\'technical_refund\'',[userA.id])).rows[0].count),1);const recoverySeason=(await a.post('/api/seasons').set('x-csrf-token',await csrf(a)).send({state:newState({...NUMPY_DEMO_CAMPAIGN,id:randomUUID()})}).expect(201)).body.season;
   const retryEntry = { seasonId: recoverySeason.id, taskId: recoverySeason.state.campaign.stages[0].tasks[0].id, tier: 'ordinary' };

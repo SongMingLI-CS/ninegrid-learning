@@ -1,3 +1,4 @@
+import { assessmentEvidence, needsReasoning, reasoningRequired } from '../../shared/assessment';
 import { useEffect, useRef, useState } from 'react';
 import type { LessonContent, Task, TaskProgress } from '../../shared/types';
 import { accountRequest } from '../lib/accountRequest';
@@ -69,9 +70,11 @@ export function LessonWorkspace({ task, userId, seasonId, progress, content, loa
   };
   const locked = progress.status === 'completed' || !editable;
   const canReverify = progress.status === 'completed' && progress.verification === 'self';
+  const needsExplanation = editable && (!locked || canReverify) && progress.evidence.trim().length >= 20
+    && needsReasoning(task, assessmentEvidence(progress));
   const canSettle = progress.status === 'completed'
-    ? canReverify && progress.evaluationSource === 'ai' && Boolean(progress.evaluation?.passed && progress.evaluation.score >= 70)
-    : Boolean(progress.selfChecked || progress.evaluationSource === 'ai' && progress.evaluation?.passed);
+    ? canReverify && !needsExplanation && progress.evaluationSource === 'ai' && Boolean(progress.evaluation?.passed && progress.evaluation.score >= 70)
+    : Boolean(progress.selfChecked || !needsExplanation && progress.evaluationSource === 'ai' && progress.evaluation?.passed);
   return <article className="lesson-workspace" aria-label="学习工作区">
     <header className="lesson-heading"><div><span className="micro-label">{task.track === 'branch' ? '选修支线' : '主线任务'}</span><h2>{task.title}</h2><p>{task.brief}</p></div><span className="lesson-time">约 {task.minutes} 分钟</span></header>
     {loading && <div className="lesson-loading" role="status">正在按课程蓝图编写本任务内容…{onCancel&&<button type="button" onClick={onCancel}>取消</button>}</div>}
@@ -92,8 +95,11 @@ export function LessonWorkspace({ task, userId, seasonId, progress, content, loa
     </>}
     <section className="lesson-deliverable">
       <span className="lesson-kicker">交付与验收</span><h3>{task.acceptance}</h3>
-      <label className="evidence-label">原始完成证据<textarea aria-label="学习答案与成果" value={progress.evidence} disabled={locked} onChange={event => onEvidence(event.target.value)} placeholder="先写自己的预测，再贴代码、输出、解释或卡住的位置。"/></label>
-      {canReverify && <label className="evidence-label supplemental-evidence">补充证据（可选）<textarea aria-label="补充证据" readOnly={!editable || busy} value={progress.supplementalEvidence ?? ''} onChange={event => onSupplementalEvidence?.(event.target.value)} placeholder="补充新的运行结果、解释或修正后的作品；原始完成记录会保留。"/></label>}
+      <label className="evidence-label">原始完成证据<textarea aria-label="学习答案与成果" aria-describedby={needsExplanation && !canReverify ? 'lesson-reasoning' : undefined} value={progress.evidence} disabled={locked} onChange={event => onEvidence(event.target.value)} placeholder="先写自己的预测，再贴代码、输出、解释或卡住的位置。"/></label>
+      {canReverify && <label className="evidence-label supplemental-evidence">补充证据（可选）<textarea aria-label="补充证据" aria-describedby={needsExplanation ? 'lesson-reasoning' : undefined} readOnly={!editable || busy} value={progress.supplementalEvidence ?? ''} onChange={event => onSupplementalEvidence?.(event.target.value)} placeholder="补充新的运行结果、解释或修正后的作品；原始完成记录会保留。"/></label>}
+      {needsExplanation && <p className="lesson-feedback" role="status" id="lesson-reasoning">
+        {reasoningRequired.error} {canReverify ? '请写在补充证据里。' : '补充后即可请求 AI 核验。'}
+      </p>}
       {seasonId && userId && <section className="image-evidence">
         <strong>学习图片与过程检查</strong><p>可上传题目截图、手写过程或运行结果。图片分析用于辅助反馈，不单独证明掌握。</p>
         <label>选择图片<input type="file" accept="image/png,image/jpeg,image/webp" disabled={imageBusy || !editable || busy} onChange={event => void uploadImage(event.target.files?.[0])}/></label>
@@ -104,10 +110,10 @@ export function LessonWorkspace({ task, userId, seasonId, progress, content, loa
         </>}
         {imageAnalysis && <div className="lesson-feedback"><strong>识别到的内容：</strong>{imageAnalysis.recognizedText || '没有识别到清晰文字'}<p>{imageAnalysis.analysis}</p>{imageAnalysis.uncertainties.length > 0 && <p>不确定处：{imageAnalysis.uncertainties.join('；')}</p>}<p>下一步：{imageAnalysis.nextStep}</p><small>图片本身未被视为独立掌握证明。</small></div>}
       </section>}
-      <div className="lesson-actions"><button type="button" onClick={onSelfCheck} disabled={busy || locked}>我已独立完成 · 自评</button><button type="button" onClick={onEvaluate} disabled={busy || (progress.status === 'completed' ? !canReverify : !editable)}>{busy ? '核验中…' : canReverify ? '基于原证据请求 AI 核验' : '提交给 AI 核验'}</button><button type="button" onClick={onComplete} disabled={busy || !canSettle}>{canReverify ? '升级为 AI 验证' : '结算任务与奖励'}</button></div>
+      <div className="lesson-actions"><button type="button" onClick={onSelfCheck} disabled={busy || locked}>我已独立完成 · 自评</button><button type="button" onClick={onEvaluate} disabled={busy || needsExplanation || (progress.status === 'completed' ? !canReverify : !editable)}>{busy ? '核验中…' : canReverify ? '基于原证据请求 AI 核验' : '提交给 AI 核验'}</button><button type="button" onClick={onComplete} disabled={busy || !canSettle}>{canReverify ? '升级为 AI 验证' : '结算任务与奖励'}</button></div>
       {progress.selfChecked && <p className="lesson-feedback" role="status">自我检查已记录；这不是 AI 掌握度或百分制评分。</p>}
       {progress.status === 'completed' && <p className="lesson-feedback" role="status">成果已保存 · {progress.verification === 'ai' ? 'AI 已核验' : '由你自行完成'} · 复习已安排</p>}
-      {feedback && <p className="lesson-feedback" role="status">{feedback}</p>}
+      {feedback && !(needsExplanation && progress.evaluation?.passed) && <p className="lesson-feedback" role="status">{feedback}</p>}
     </section>
   </article>;
 }

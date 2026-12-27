@@ -1,3 +1,4 @@
+import { needsReasoning, reasoningRequired } from '../../shared/assessment';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, Clock3, RefreshCw, ShieldCheck, Swords } from 'lucide-react';
 import { CHALLENGES, formatHafverCoins, MAX_HAFVER_COINS } from '../../shared/economy';
@@ -99,6 +100,7 @@ export function ChallengesScreen({ userId, account, onExit, onLogout, onNavigate
 
   function editAnswer(value: string) {
     if (!active || active.status !== 'active' || writing.current) return;
+    if (error === reasoningRequired.error) setError('');
     setAnswer(value);
     latestAnswer.current = value;
     try {
@@ -265,7 +267,8 @@ export function ChallengesScreen({ userId, account, onExit, onLogout, onNavigate
   const evaluating = active?.status === 'evaluating';
   const answering = active?.status === 'active';
   const evidence = evaluating ? active?.evidence ?? '' : answer;
-  const canSubmit = !locked && (answering || evaluating) && evidence.trim().length >= 20 && evidence.length <= 20000;
+  const needsExplanation = answering && activeTask && evidence.trim().length >= 20 && needsReasoning(activeTask, evidence);
+  const canSubmit = !locked && !needsExplanation && (answering || evaluating) && evidence.trim().length >= 20 && evidence.length <= 20000;
 
   async function perform(action: 'enter' | 'submit' | 'abandon') {
     if (locked || writing.current) return;
@@ -291,6 +294,10 @@ export function ChallengesScreen({ userId, account, onExit, onLogout, onNavigate
       if (entering && !response.ok) {
         if (code === 'INSUFFICIENT_BALANCE') { setError('余额不足，请核对入场费。'); return; }
         if (code === 'DAILY_CHALLENGE_LIMIT') { setError('24 小时内只能参加一局挑战。'); return; }
+      }
+      if (action === 'submit' && !response.ok && code === reasoningRequired.code) {
+        setError(reasoningRequired.error);
+        return;
       }
       const run = data.challenge;
       if (entering && response.ok && run?.status === 'active' && typeof run.id === 'string' && run.id
@@ -353,7 +360,7 @@ export function ChallengesScreen({ userId, account, onExit, onLogout, onNavigate
       {answering || evaluating ? <>
         <label>你的解释或成果
           <textarea value={evidence} readOnly={evaluating || busy} onChange={event => editAnswer(event.target.value)}
-            minLength={20} maxLength={20000} placeholder="说明推理、步骤或成果，至少 20 个字符。" aria-describedby="answer-help"/>
+            minLength={20} maxLength={20000} placeholder="说明推理、步骤或成果，至少 20 个字符。" aria-describedby={needsExplanation ? 'answer-help challenge-reasoning' : 'answer-help'}/>
         </label>
         <p id="answer-help" aria-live="polite">{evaluating
           ? '答案已锁定。请先刷新查看结果。超过 3 分钟仍在评价，可用原答案重试。'
@@ -361,6 +368,7 @@ export function ChallengesScreen({ userId, account, onExit, onLogout, onNavigate
           : draftState === 'restored' ? '已恢复此标签页的草稿，尚未提交。'
           : draftState === 'saved' ? '草稿已暂存在此标签页，尚未提交。退出账号后会清除。'
           : '此标签页会暂存输入。关闭标签页前请先复制答案。'}</p>
+        {needsExplanation && <p role="status" id="challenge-reasoning">{reasoningRequired.error}</p>}
         {confirming ? <div className="challenge-confirm" role="group" aria-label="确认放弃本局">
           <p>放弃后无法恢复本局，入场费不退还。仍要放弃吗？</p>
           <div className="challenge-actions">

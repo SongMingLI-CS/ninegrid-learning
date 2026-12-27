@@ -1,3 +1,4 @@
+import { assessmentEvidence, needsReasoning, reasoningRequired } from '../shared/assessment';
 import { requestGenerationBatch } from './lib/generationRequest';
 import { TaskSearch, type TaskLocation } from './components/TaskSearch';
 import { AccountUsage } from './components/AccountUsage';
@@ -1257,17 +1258,35 @@ function App() {
     if (!task || !taskProgress || taskProgress.evidence.trim().length < 20) {
       flash({ title: '请先提交可供核验的情报', body: '写下至少 20 个字的答案或作品记录，AI 会依据课程验收标准核对。', tone: 'warning' }); return;
     }
-    const targetTask = task; const targetId = task.id; const originalEvidence = taskProgress.evidence; const supplementalEvidence = taskProgress.supplementalEvidence ?? ''; const evidence = supplementalEvidence.trim() ? `${originalEvidence}\n\n补充证据：\n${supplementalEvidence}` : originalEvidence; const submitted = currentState.current; const archiveAtStart = serverArchive.current; setBusy('evaluate'); const controller = new AbortController(); activeRequest.current = controller;
+    const targetTask = task;
+    const targetId = task.id;
+    const originalEvidence = taskProgress.evidence;
+    const supplementalEvidence = taskProgress.supplementalEvidence ?? '';
+    const evidence = assessmentEvidence(taskProgress);
+    if (needsReasoning(task, evidence)) {
+      flash({ title: '请补充推理依据', body: reasoningRequired.error, tone: 'warning' });
+      return;
+    }
+    const submitted = currentState.current;
+    const archiveAtStart = serverArchive.current;
+    setBusy('evaluate');
+    const controller = new AbortController();
+    activeRequest.current = controller;
     try {
       const run = async (archive?: NonNullable<typeof serverArchive.current>) => {
         if (accountUser && archive) await writeServerArchive(archive, submitted);
         const response = await accountRequest(accountUser?.id, '/api/evaluate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ task: targetTask, evidence, verificationSource: 'ai', ...(accountUser && archive ? { seasonId: archive.id, taskId: targetId } : {}), ...clientProvider }), signal: controller.signal });
         const payload = await response.json();
+        if (!response.ok && payload.code === reasoningRequired.code) {
+          flash({ title: '请补充推理依据', body: reasoningRequired.error, tone: 'warning' });
+          return;
+        }
         if (!response.ok) throw new Error(payload.error || 'AI 校准失败');
         if (accountUser && archive && serverArchive.current === archive && payload.revision) archive.revision = payload.revision;
         return payload;
       };
       const payload = accountUser ? await queueServerRequest(archive => run(archive)) : await run();
+      if (!payload) return;
       if (payload.verification !== 'ai') throw new Error('服务端未返回可验证的 AI 验收来源');
       const result = payload.evaluation;
       const current = currentState.current;
@@ -1318,6 +1337,11 @@ function App() {
     if (settlementInFlight.current) return;
     if (readOnly) { setSaveError('此赛季只读，请在个人主页恢复后继续。'); return; }
     const progress = diagnostic?.progress[task.id] ?? taskProgress;
+    if (!diagnostic && task && progress?.evaluationSource === 'ai' && progress.evaluation?.passed
+        && needsReasoning(task, assessmentEvidence(progress))) {
+      flash({ title: '请补充推理依据', body: reasoningRequired.error, tone: 'warning' });
+      return;
+    }
     if (!task || !progress || (!progress.selfChecked && !(progress.evaluationSource === 'ai' && progress.evaluation?.passed))) { flash({ title: '还没有可结算的检查记录', body: '先自行核对目标和证据，或提交给 AI 验收。', tone: 'warning' }); return; }
     settlementInFlight.current = true;
     const targetId = task.id; const submitted = diagnostic ?? currentState.current;
@@ -1499,6 +1523,8 @@ function App() {
   const timeLabel = `${String(Math.floor(seconds / 3600)).padStart(2, '0')}:${String(Math.floor(seconds / 60) % 60).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
   const taskEditable = !!task && !readOnly && taskProgress?.status !== 'completed'
     && isTaskUnlocked(campaign, state.progress, task.id);
+  const needsExplanation = taskEditable && taskProgress && taskProgress.evidence.trim().length >= 20
+    && needsReasoning(task, assessmentEvidence(taskProgress));
   const stageMainline = currentStage?.mainlineTaskIds ?? currentStage?.tasks.filter(item => (item.track ?? 'main') === 'main').map(item => item.id) ?? [];
   const stageProgress = stageMainline.filter(id => state.progress[id]?.status === 'completed').length;
   const renderedStageTasks = visibleStageTasks.map((item,index) => ({ item, number:index + 1 }))
@@ -1880,11 +1906,12 @@ function App() {
 
             {task.resources.length > 0 && <div className="sources-row"><BookOpen size={14}/><span>原始资料线索</span>{task.resources.map(source => <a key={source.url} href={source.url} target="_blank" rel="noreferrer">{source.title}<SquareArrowOutUpRight size={11}/></a>)}</div>}
 
-            <div className="evidence-box"><div className="evidence-head"><span><FileText size={15}/>行动记录与撤离证据</span><span>{taskProgress?.evidence?.trim().length ?? 0} 字</span></div><textarea aria-label="行动记录与撤离证据" value={taskProgress?.evidence ?? ''} disabled={!taskEditable} onChange={event => update(setEvidence(state, task.id, event.target.value))} placeholder={task.kind === 'recall' ? '先不看笔记，把答案用自己的话写下来。也可以贴上你亲手写的代码或作品路径。' : '记录你做了什么、观察到什么、还卡在哪里。也可以贴作品路径或关键代码…'} /><div className="evidence-footer"><span>提交至少 20 字的答案、过程或作品说明</span><span>{taskProgress?.status === 'completed' ? '撤离成功' : accountUser ? syncStatus === 'saved' ? '已同步到服务器' : syncStatus === 'saving' ? '正在同步…' : '服务器尚未确认保存' : '记录仅保存在此设备'}</span></div></div>
+            <div className="evidence-box"><div className="evidence-head"><span><FileText size={15}/>行动记录与撤离证据</span><span>{taskProgress?.evidence?.trim().length ?? 0} 字</span></div><textarea aria-label="行动记录与撤离证据" aria-describedby={needsExplanation ? 'task-reasoning' : undefined} value={taskProgress?.evidence ?? ''} disabled={!taskEditable} onChange={event => update(setEvidence(state, task.id, event.target.value))} placeholder={task.kind === 'recall' ? '先不看笔记，把答案用自己的话写下来。也可以贴上你亲手写的代码或作品路径。' : '记录你做了什么、观察到什么、还卡在哪里。也可以贴作品路径或关键代码…'} /><div className="evidence-footer"><span>提交至少 20 字的答案、过程或作品说明</span><span>{taskProgress?.status === 'completed' ? '撤离成功' : accountUser ? syncStatus === 'saved' ? '已同步到服务器' : syncStatus === 'saving' ? '正在同步…' : '服务器尚未确认保存' : '记录仅保存在此设备'}</span></div></div>
 
-            {taskProgress?.evaluation && <div className={`evaluation-card ${taskProgress.evaluation.passed ? 'evaluation-pass' : 'evaluation-retry'}`}><div className="evaluation-header"><span>{taskProgress.verification === 'ai' ? <Sparkles size={15}/> : <ShieldCheck size={15}/>} {taskProgress.verification === 'ai' ? `AI 校准 · ${taskProgress.evaluation.score} 分` : '行动员自评'}{taskProgress.status === 'completed' && <span className="verdict-chip">已撤离</span>}</span><span className="evaluation-score">{taskProgress.evaluation.passed ? <CircleCheck size={15}/> : <RotateCcw size={14}/>}</span></div><p>{taskProgress.evaluation.feedback}</p>{taskProgress.evaluation.gaps.length > 0 && <ul>{taskProgress.evaluation.gaps.map(gap => <li key={gap}>{gap}</li>)}</ul>}<small>下一步：{taskProgress.evaluation.nextStep}</small></div>}
+            {needsExplanation && <p id="task-reasoning" className="lesson-feedback" role="status">{reasoningRequired.error}</p>}
+            {taskProgress?.evaluation && !(needsExplanation && taskProgress.evaluation.passed) && <div className={`evaluation-card ${taskProgress.evaluation.passed ? 'evaluation-pass' : 'evaluation-retry'}`}><div className="evaluation-header"><span>{taskProgress.verification === 'ai' ? <Sparkles size={15}/> : <ShieldCheck size={15}/>} {taskProgress.verification === 'ai' ? `AI 校准 · ${taskProgress.evaluation.score} 分` : '行动员自评'}{taskProgress.status === 'completed' && <span className="verdict-chip">已撤离</span>}</span><span className="evaluation-score">{taskProgress.evaluation.passed ? <CircleCheck size={15}/> : <RotateCcw size={14}/>}</span></div><p>{taskProgress.evaluation.feedback}</p>{taskProgress.evaluation.gaps.length > 0 && <ul>{taskProgress.evaluation.gaps.map(gap => <li key={gap}>{gap}</li>)}</ul>}<small>下一步：{taskProgress.evaluation.nextStep}</small></div>}
 
-            {taskEditable && <div className="assessment-actions"><button className="review-button" onClick={selfEvaluate} disabled={busy !== null || !taskProgress?.evidence.trim()}><ShieldCheck size={14}/>仅记录自评，不给掌握分</button><button className="ai-assessment-button" onClick={evaluateWithAI} disabled={busy !== null || !taskProgress?.evidence.trim()}>{busy === 'evaluate' ? <><span className="spinner"/> 正在核验…</> : <><Sparkles size={14}/>请 AI 核验</>}</button><button className={'extract-button ' + (taskProgress?.selfChecked || taskProgress?.evaluationSource === 'ai' && taskProgress?.evaluation?.passed ? 'extract-ready' : '')} onClick={() => void settleTask()} disabled={busy !== null}><span><ArrowUpRight size={17}/></span>结算任务 · +{getTaskReward(task).xp} XP</button></div>}
+            {taskEditable && <div className="assessment-actions"><button className="review-button" onClick={selfEvaluate} disabled={busy !== null || !taskProgress?.evidence.trim()}><ShieldCheck size={14}/>仅记录自评，不给掌握分</button><button className="ai-assessment-button" onClick={evaluateWithAI} disabled={busy !== null || needsExplanation || !taskProgress?.evidence.trim()}>{busy === 'evaluate' ? <><span className="spinner"/> 正在核验…</> : <><Sparkles size={14}/>请 AI 核验</>}</button><button className={'extract-button ' + (taskProgress?.selfChecked || !needsExplanation && taskProgress?.evaluationSource === 'ai' && taskProgress?.evaluation?.passed ? 'extract-ready' : '')} onClick={() => void settleTask()} disabled={busy !== null}><span><ArrowUpRight size={17}/></span>结算任务 · +{getTaskReward(task).xp} XP</button></div>}
             {taskProgress?.status === 'completed' && <div className="completed-banner"><CircleCheck size={16}/><span>成果已归档 <small>{taskProgress.verification === 'ai' ? 'DeepSeek 核验' : '自行完成（未视为 AI 掌握）'}</small></span><span>+{getTaskReward(task).xp} XP</span></div>}
             <div className="detail-bottom"><span><span className="service-dot"/>{accountUser ? archiveStatus : saveError ? '本机自动保存失败' : '本机自动保存'}</span><span><ShieldCheck size={13}/>{accountUser ? '草稿可能保留在此设备' : '浏览器本地存储，未启用加密'}</span></div>
           </section>

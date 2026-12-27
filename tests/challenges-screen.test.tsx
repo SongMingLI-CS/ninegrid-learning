@@ -48,6 +48,26 @@ const selectSeason = () => screen.getByLabelText<HTMLSelectElement>('参加赛�
 describe('challenge entry', () => {
   afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); sessionStorage.clear(); });
 
+  it('keeps an unsubmitted answer editable until a required explanation is present', async () => {
+    const course = season('A', ['one']);
+    course.state.campaign.stages[0].tasks[0].acceptance = '结果和理由都必须正确。';
+    renderEntry([course]);
+    await screen.findByText('普通学习挑战');
+    fireEvent.click(confirmEntry());
+    await screen.findByText('合成挑战正文');
+    const field = screen.getByRole<HTMLTextAreaElement>('textbox', { name: '你的解释或成果' });
+    const submit = screen.getByRole<HTMLButtonElement>('button', { name: '提交并请求验收' });
+    const original = '我的答案为形状 (2,3)，数组结果为 [[1,2,9],[3,4,8]]。';
+    fireEvent.change(field, { target: { value: original } });
+    expect(submit.disabled).toBe(true);
+    expect(field.readOnly).toBe(false);
+    expect(field.value).toBe(original);
+    expect(screen.getByText(/请保留结果/)).toBeTruthy();
+    fireEvent.change(field, { target: { value: original + '第二个数组逐行接到右边。' } });
+    expect(submit.disabled).toBe(false);
+    expect(screen.queryByText(/请保留结果/)).toBeNull();
+  });
+
   it('previews the sole available task and only debits after explicit confirmation', async () => {
     const entries = renderEntry([season('A', ['one'])]);
     await screen.findByText('普通学习挑战');

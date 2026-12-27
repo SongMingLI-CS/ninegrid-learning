@@ -1,3 +1,4 @@
+import { needsReasoning, reasoningRequired } from '../shared/assessment';
 import { randomInt, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { COLLECTION_CATALOG } from '../shared/catalog';
@@ -11,7 +12,7 @@ type Claim = {
 type ClaimResult =
   | { kind: 'claimed'; claim: Claim }
   | { kind: 'completed'; challenge: Record<string, unknown> }
-  | { kind: 'blocked'; code: 'CHALLENGE_NOT_FOUND' | 'CHALLENGE_NOT_ACTIVE' | 'SUBMISSION_ALREADY_LOCKED' | 'EVALUATION_IN_PROGRESS' };
+  | { kind: 'blocked'; code: 'CHALLENGE_NOT_FOUND' | 'CHALLENGE_NOT_ACTIVE' | 'SUBMISSION_ALREADY_LOCKED' | 'EVALUATION_IN_PROGRESS' | typeof reasoningRequired.code };
 
 async function transaction<T>(pool: Pool, work: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
@@ -51,12 +52,16 @@ export function claimChallenge(pool: Pool, id: string, userId: string, evidence:
       if (row.busy) return { kind: 'blocked', code: 'EVALUATION_IN_PROGRESS' };
     } else return { kind: 'blocked', code: 'CHALLENGE_NOT_ACTIVE' };
 
+    const state: LearningState = row.state;
+    const task = state.campaign.stages.flatMap(stage => stage.tasks).find(item => item.id === row.task_id);
+    // Allow corrections before the first lock. Never replace a previously locked answer.
+    if (row.status === 'active' && task && needsReasoning(task, evidence)) {
+      return { kind: 'blocked', code: reasoningRequired.code };
+    }
     const attempt = randomUUID();
     await client.query(`UPDATE challenge_runs SET status='evaluating', evidence=$1,
       submitted_at=COALESCE(submitted_at, now()), evaluation_attempt_id=$2, evaluation_started_at=now()
       WHERE id=$3`, [evidence, attempt, id]);
-    const state: LearningState = row.state;
-    const task = state.campaign.stages.flatMap(stage => stage.tasks).find(item => item.id === row.task_id);
     return { kind: 'claimed', claim: { id, userId, attempt, tier: row.tier, task,
       taskId: row.task_id, seasonId: row.season_id } };
   });

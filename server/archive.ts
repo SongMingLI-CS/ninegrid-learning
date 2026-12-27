@@ -1,3 +1,4 @@
+import { assessmentEvidence, needsReasoning, reasoningRequired } from '../shared/assessment';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import type { Express, Request } from 'express';
 import type { Pool } from 'pg';
@@ -27,7 +28,7 @@ const publicSeason = (row: Row) => ({ id: row.id, campaignId: row.campaign_id, t
 export function taskEvidence(state: LearningState, taskId: string): string {
   const progress = state.progress[taskId];
   if (!progress) return '';
-  return [progress.evidence, progress.supplementalEvidence?.trim() ? `补充证据：\n${progress.supplementalEvidence}` : ''].filter(Boolean).join('\n\n');
+  return assessmentEvidence(progress);
 }
 export function evidenceHash(evidence: string): string { return createHash('sha256').update(evidence, 'utf8').digest('hex'); }
 
@@ -664,9 +665,16 @@ export function mountArchiveRoutes(app: Express, { pool }: Options): void {
       if (taskEvidence(previous, task.id).trim().length < 20) { await client.query('ROLLBACK'); res.status(422).json({ error: 'EVIDENCE_REQUIRED' }); return; }
       let verification: 'self' | 'ai' = 'self';
       if (req.body.verification === 'ai') {
-        const hash = evidenceHash(taskEvidence(previous, task.id));
+        const evidence = taskEvidence(previous, task.id);
+        // A pre-upgrade, unredeemed pass still needs to meet today's evidence requirements.
+        if (!(progress.status === 'completed' && progress.verification === 'ai') && needsReasoning(task, evidence)) {
+          await client.query('ROLLBACK');
+          res.status(422).json(reasoningRequired);
+          return;
+        }
+        const hash = evidenceHash(evidence);
         const checked = await passedEvaluation(client, ownerOf(req), row.id, task.id, hash);
-        if (!checked || progress.evaluationSource !== 'ai' || progress.evaluationEvidence !== taskEvidence(previous, task.id) || !progress.evaluation?.passed || progress.evaluation.score < 70) { await client.query('ROLLBACK'); res.status(422).json({ error: 'AI_EVALUATION_REQUIRED' }); return; }
+        if (!checked || progress.evaluationSource !== 'ai' || progress.evaluationEvidence !== evidence || !progress.evaluation?.passed || progress.evaluation.score < 70) { await client.query('ROLLBACK'); res.status(422).json({ error: 'AI_EVALUATION_REQUIRED' }); return; }
         if (progress.status === 'completed' && progress.verification === 'ai') { await client.query('ROLLBACK'); res.json({ season: publicSeason(row), alreadyCompleted: true, rewards: [] }); return; }
         verification = 'ai';
       } else if (!progress.selfChecked) { await client.query('ROLLBACK'); res.status(422).json({ error: 'SELF_CHECK_REQUIRED' }); return; }
